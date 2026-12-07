@@ -165,7 +165,8 @@ def _parse_range(header, size):
 
 def run(name, dependencies, marker=None, start_gate=None, announce_gate=None,
         block_while=None, fail_once=None, fixed_port=0, download=False,
-        pause_gate=None, version_file=None, counter_file=None):
+        pause_gate=None, version_file=None, counter_file=None,
+        hold_gate=None, value=None):
     for port in dependencies.values():
         if fetch(port) != (200, b'ready'):
             return 8
@@ -224,6 +225,22 @@ def run(name, dependencies, marker=None, start_gate=None, announce_gate=None,
                 body = ','.join(names).encode('ascii')
             elif self.path == '/ready':
                 body = b'ready'
+            elif self.path == '/value':
+                body = (value or name).encode('ascii')
+            elif self.path == '/hold':
+                # Park inside the front service until an external gate opens,
+                # then walk the dependency chain using the ports this process
+                # received at startup, so the request stays pinned to one
+                # configuration generation across a rollout cutover.
+                if hold_gate is not None:
+                    _wait_gate(hold_gate)
+                parts = [value or name]
+                for dep_name, port in dependencies.items():
+                    status, dep_body = fetch(port, '/value')
+                    parts.append(
+                        f'{dep_name}={dep_body.decode("ascii", "replace")}'
+                        if status == 200 else f'{dep_name}=?')
+                body = '|'.join(parts).encode('ascii')
             else:
                 body = name.encode('ascii')
             self.send_response(200)
@@ -280,4 +297,6 @@ if __name__ == '__main__':
         pause_gate=options.get('--pause-gate'),
         version_file=options.get('--version-file'),
         counter_file=options.get('--counter'),
+        hold_gate=options.get('--hold-gate'),
+        value=options.get('--value'),
     ))

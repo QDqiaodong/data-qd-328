@@ -96,13 +96,16 @@ def _recursive_signatures(specs):
 
 
 _PROXY_TIMEOUT = 2.0
+# A new request that reaches a public entry while its backend generation is
+# being swapped waits at most this long for the switch to finish.
+_SWITCH_TIMEOUT = 5.0
 
 
 class _Instance:
     """One child process, shared between groups or private to a single group."""
     __slots__ = ('signature', 'name', 'argv', 'requires', 'state', 'child',
                  'port', 'error', 'launcher', 'users', 'reserved', 'entry',
-                 'repairing')
+                 'repairing', 'internal', 'in_flight')
 
     def __init__(self, signature, name, argv, requires):
         self.signature = signature
@@ -121,6 +124,11 @@ class _Instance:
         # Stable public entry (repairable mode only).
         self.entry = None
         self.repairing = False
+        # Per-generation internal entry wiring this instance's dependants
+        # (rollout mode only).
+        self.internal = None
+        # Requests currently being forwarded to this instance.
+        self.in_flight = 0
 
     def serving(self):
         """True when requests may be forwarded to this instance."""
@@ -138,9 +146,15 @@ class _Entry:
 
     With ``downloads`` enabled, GETs below ``/download/`` are coalesced and
     streamed by the pool's download manager instead of being buffered whole.
+
+    In rollout mode an entry can briefly be ``switching`` while its bound
+    instance is replaced by a new generation: requests that arrive during
+    that window wait a bounded time for the cutover instead of racing the
+    swap.
     """
 
-    def __init__(self, instance, dependencies, downloads=False, manager=None):
+    def __init__(self, instance, dependencies, downloads=False, manager=None,
+                 cond=None, rollout=False):
         self.instance = instance
         self.dependencies = tuple(dependencies)
         self.downloads = downloads
@@ -148,6 +162,9 @@ class _Entry:
         self.port = None
         self._server = None
         self._thread = None
+        self._cond = cond
+        self.rollout = rollout
+        self.switching = False
 
     def start(self):
         server = _EntryServer(('127.0.0.1', 0), _EntryHandler)
@@ -161,6 +178,19 @@ class _Entry:
         if not self.instance.serving():
             return False
         return all(dependency.healthy() for dependency in self.dependencies)
+
+    def wait_switch_done(self):
+        """Block until the in-progress generation swap finishes or times out."""
+        if self._cond is None:
+            return True
+        deadline = time.monotonic() + _SWITCH_TIMEOUT
+        with self._cond:
+            while self.switching:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(min(_POLL_INTERVAL, remaining))
+        return True
 
     def close(self):
         server, thread = self._server, self._thread
@@ -186,10 +216,30 @@ class _EntryHandler(BaseHTTPRequestHandler):
                 _DOWNLOAD_PREFIX):
             entry.manager.handle(self, entry)
             return
+        if entry.rollout and not entry.wait_switch_done():
+            # A new request waited longer than the bounded cutover window.
+            self._reply(503, b'unavailable')
+            return
         if not entry.healthy():
             self._reply(503, b'unavailable')
             return
-        port = entry.instance.port
+        # Pin the instance before forwarding: a cutover may rebind the entry
+        # while this request is in flight, and an admitted request must keep
+        # talking to the generation it was accepted against.
+        inst = entry.instance
+        cond = entry._cond
+        if cond is not None:
+            with cond:
+                inst.in_flight += 1
+        try:
+            self._forward(entry, inst)
+        finally:
+            if cond is not None:
+                with cond:
+                    inst.in_flight -= 1
+                    cond.notify_all()
+    def _forward(self, entry, inst):
+        port = inst.port
         try:
             client = HTTPConnection('127.0.0.1', port, timeout=_PROXY_TIMEOUT)
             try:
@@ -757,7 +807,7 @@ class _DownloadBatch:
 class _GroupState:
     __slots__ = ('name', 'ordered', 'specs', 'signatures', 'shared', 'private',
                  'state', 'cancel', 'seq', 'claim', 'admitted', 'ports', 'new_instances',
-                 'entries')
+                 'entries', 'internal', 'rolling', 'rollout_candidates')
 
     def __init__(self, name, ordered, signatures, shared, private, seq):
         self.name = name
@@ -776,6 +826,15 @@ class _GroupState:
         self.new_instances = ()
         # Published entries per service name (repairable mode only).
         self.entries = {}
+        # Per-generation internal entries per private service name; their
+        # stable ports are the dependency ports handed to child processes in
+        # rollout mode, so an old chain keeps reaching its own generation
+        # after the published entries switch to the new one.
+        self.internal = {}
+        # A rollout currently in progress blocks other mutating operations.
+        self.rolling = False
+        # Candidate instances of the in-flight rollout, before cutover.
+        self.rollout_candidates = ()
 
     def instance(self, pool, name):
         if name in self.shared:
@@ -785,6 +844,21 @@ class _GroupState:
     def all_instances(self, pool):
         for spec in self.ordered:
             yield self.instance(pool, spec.name)
+
+
+class _RolloutPlan:
+    """Bookkeeping for one in-flight configuration rollout."""
+    __slots__ = ('gs', 'scope', 'old_instances', 'new_instances',
+                 'new_internal')
+
+    def __init__(self, gs, scope, old_instances, new_instances, new_internal):
+        self.gs = gs
+        # Service names in dependency order.
+        self.scope = scope
+        self.old_instances = old_instances
+        self.new_instances = new_instances
+        # Per-generation internal dependency entries for the candidates.
+        self.new_internal = new_internal
 
 
 class Group:
@@ -845,7 +919,8 @@ class DeploymentPool:
     and outstanding capacity reservations) never exceed ``max_children``.
     """
 
-    def __init__(self, max_children, *, repairable=False, downloads=False):
+    def __init__(self, max_children, *, repairable=False, downloads=False,
+                 rollouts=False):
         if isinstance(max_children, bool) or not isinstance(max_children, int) \
                 or not 1 <= max_children <= _MAX_CHILDREN_CAP:
             raise ValueError('max_children must be an integer between 1 and 32')
@@ -853,11 +928,18 @@ class DeploymentPool:
             raise ValueError('repairable must be a boolean')
         if not isinstance(downloads, bool):
             raise ValueError('downloads must be a boolean')
+        if not isinstance(rollouts, bool):
+            raise ValueError('rollouts must be a boolean')
         if downloads and not repairable:
             raise ValueError('downloads requires repairable mode')
+        if rollouts and not repairable:
+            raise ValueError('rollouts requires repairable mode')
+        if rollouts and downloads:
+            raise ValueError('rollouts and downloads are mutually exclusive')
         self._max = max_children
         self._repairable = repairable
         self._downloads = downloads
+        self._rollouts = rollouts
         self._cond = threading.Condition()
         self._instances = {}
         self._groups = {}
@@ -955,6 +1037,9 @@ class DeploymentPool:
             gs = self._groups.get(group)
             if gs is None:
                 return
+            if gs.rolling:
+                raise ValueError(
+                    f'group {group!r} is being rolled out')
             if gs.state == 'starting':
                 gs.cancel = True
                 self._cond.notify_all()
@@ -1020,8 +1105,12 @@ class DeploymentPool:
                     # request made later therefore keeps going through the
                     # proxy even if the backend process is replaced.
                     for spec in gs.ordered:
-                        if gs.instance(self, spec.name).state == 'ready':
+                        inst = gs.instance(self, spec.name)
+                        if inst.state == 'ready':
                             self._ensure_entry_locked(gs, spec)
+                            if self._rollouts and spec.name not in gs.shared:
+                                self._ensure_internal_locked(
+                                    gs, spec, inst, gs.internal)
                 for spec in gs.ordered:
                     inst = gs.instance(self, spec.name)
                     if inst.state == 'ready':
@@ -1056,6 +1145,10 @@ class DeploymentPool:
                     if self._repairable:
                         for spec in gs.ordered:
                             self._ensure_entry_locked(gs, spec)
+                            if self._rollouts and spec.name not in gs.shared:
+                                self._ensure_internal_locked(
+                                    gs, spec, gs.instance(self, spec.name),
+                                    gs.internal)
                         gs.ports = {spec.name: gs.entries[spec.name].port
                                     for spec in gs.ordered}
                     else:
@@ -1066,15 +1159,7 @@ class DeploymentPool:
                     return dict(gs.ports)
                 if action == 'launch':
                     spec, inst = launch
-                    if self._repairable:
-                        dependency_ports = {
-                            dep: gs.entries[dep].port for dep in spec.requires
-                        }
-                    else:
-                        dependency_ports = {
-                            dep: gs.instance(self, dep).port
-                            for dep in spec.requires
-                        }
+                    dependency_ports = self._dependency_ports_locked(gs, spec)
                     payload = json.dumps(dependency_ports)
                     child = subprocess.Popen(
                         [*spec.argv, payload],
@@ -1104,11 +1189,43 @@ class DeploymentPool:
             dependencies = [gs.entries[dep] for dep in spec.requires]
             entry = _Entry(inst, dependencies,
                            downloads=self._downloads,
-                           manager=self._download_manager)
+                           manager=self._download_manager,
+                           cond=self._cond,
+                           rollout=self._rollouts)
             entry.start()
             inst.entry = entry
         gs.entries[spec.name] = inst.entry
         return inst.entry
+
+    def _ensure_internal_locked(self, gs, spec, inst, internal_map):
+        """Return the per-generation internal entry for a private service."""
+        existing = internal_map.get(spec.name)
+        if existing is not None:
+            return existing
+        dependencies = [
+            internal_map[dep] if dep in internal_map else gs.entries[dep]
+            for dep in spec.requires
+        ]
+        entry = _Entry(inst, dependencies, cond=self._cond,
+                       rollout=self._rollouts)
+        entry.start()
+        inst.internal = entry
+        internal_map[spec.name] = entry
+        return entry
+
+    def _dependency_ports_locked(self, gs, spec):
+        """Dependency ports for a new child of ``gs`` (pool lock held)."""
+        if not self._repairable:
+            return {dep: gs.instance(self, dep).port
+                    for dep in spec.requires}
+        if not self._rollouts:
+            return {dep: gs.entries[dep].port for dep in spec.requires}
+        ports = {}
+        for dep in spec.requires:
+            internal = gs.internal.get(dep)
+            ports[dep] = (internal.port if internal is not None
+                          else gs.entries[dep].port)
+        return ports
 
     def _launcher_gone_locked(self, name):
         """True when the launcher group was removed or is shutting down."""
@@ -1125,6 +1242,10 @@ class DeploymentPool:
                 instances.append(inst)
         for gs in self._groups.values():
             for inst in gs.private.values():
+                if id(inst) not in seen:
+                    seen.add(id(inst))
+                    instances.append(inst)
+            for inst in gs.rollout_candidates:
                 if id(inst) not in seen:
                     seen.add(id(inst))
                     instances.append(inst)
@@ -1219,6 +1340,9 @@ class DeploymentPool:
             gs = self._groups.get(group)
             if gs is None or gs.state != 'ready':
                 raise ValueError(f'group {group!r} is not published')
+            if gs.rolling:
+                raise ValueError(
+                    f'group {group!r} is being rolled out')
             spec = gs.specs.get(service)
             if spec is None:
                 raise ValueError(f'{service!r} is not a service of group {group!r}')
@@ -1265,8 +1389,7 @@ class DeploymentPool:
                 self._cond.wait(min(_POLL_INTERVAL, remaining))
             inst.reserved = True
             self._reserved += 1
-            payload = json.dumps({dep: gs.entries[dep].port
-                                  for dep in spec.requires})
+            payload = json.dumps(self._dependency_ports_locked(gs, spec))
 
         try:
             child = subprocess.Popen(
@@ -1321,6 +1444,241 @@ class DeploymentPool:
                 self._nchildren -= 1
             inst.state = 'failed'
             inst.error = error
+            self._cond.notify_all()
+
+    # ------------------------------------------------------------------ #
+    # In-place configuration rollout
+    # ------------------------------------------------------------------ #
+
+    def rollout(self, group, service, argv, *, observe=None):
+        """Replace one healthy private service and its dependants in place.
+
+        The published entry ports never change.  Candidate processes run
+        alongside the old generation until every one of them is ready; the
+        cutover then rebinds the affected entries atomically, waits for the
+        requests already forwarded to the old generation to finish and only
+        then reaps the replaced processes.  Returns ``None`` on success.
+        """
+        if not isinstance(group, str) or not group \
+                or not isinstance(service, str) or not service:
+            raise ValueError('group and service must be non-empty strings')
+        if isinstance(argv, (str, bytes)) or not isinstance(
+                argv, (list, tuple)) or not argv:
+            raise ValueError('argv must be a non-empty command')
+        argv = tuple(argv)
+        if any(not isinstance(part, str) or not part for part in argv):
+            raise ValueError('argv must be a non-empty command of strings')
+        if observe is not None and not callable(observe):
+            raise ValueError('observe must be callable')
+
+        with self._cond:
+            if not self._rollouts:
+                raise ValueError('rollout mode is not enabled')
+            gs = self._groups.get(group)
+            if gs is None or gs.state != 'ready':
+                raise ValueError(f'group {group!r} is not published')
+            if gs.rolling:
+                raise ValueError(
+                    f'group {group!r} is already being rolled out')
+            spec = gs.specs.get(service)
+            if spec is None:
+                raise ValueError(
+                    f'{service!r} is not a service of group {group!r}')
+            if service in gs.shared:
+                raise ValueError(
+                    f'{service!r} is shared and cannot be rolled out')
+            target = gs.private[service]
+            if not target.serving():
+                raise ValueError(f'{service!r} is not healthy')
+
+            scope = self._rollout_scope_locked(gs, service)
+            free = self._max - (self._nchildren + self._reserved)
+            if free < len(scope):
+                # Reject before reserving anything: the old generation must
+                # keep serving untouched when no spare generation fits.
+                raise StartupFailed(
+                    f'rollout of {service!r} needs {len(scope)} free slots, '
+                    f'{free} available')
+
+            old_instances = {name: gs.private[name] for name in scope}
+            new_instances = {}
+            new_internal = {}
+            for name in scope:
+                old = old_instances[name]
+                candidate = _Instance(None, name, old.argv, old.requires)
+                candidate.argv = (argv if name == service else old.argv)
+                candidate.reserved = True
+                self._reserved += 1
+                new_instances[name] = candidate
+            gs.rolling = True
+            gs.rollout_candidates = tuple(new_instances.values())
+            self._cond.notify_all()
+
+        plan = _RolloutPlan(gs, scope, old_instances, new_instances,
+                            new_internal)
+        try:
+            self._rollout_launch(plan)
+            self._rollout_cutover(plan, observe)
+            self._rollout_drain_and_reap(plan)
+            return None
+        except BaseException:
+            self._rollout_abandon(plan)
+            raise
+        finally:
+            with self._cond:
+                gs.rolling = False
+                gs.rollout_candidates = ()
+                self._cond.notify_all()
+
+    def _rollout_scope_locked(self, gs, service):
+        """Private target plus every private service that depends on it."""
+        dependants = {service}
+        changed = True
+        while changed:
+            changed = False
+            for spec in gs.ordered:
+                if spec.name in gs.shared or spec.name in dependants:
+                    continue
+                if set(spec.requires) & dependants:
+                    dependants.add(spec.name)
+                    changed = True
+        return [spec.name for spec in gs.ordered if spec.name in dependants]
+
+    def _rollout_launch(self, plan):
+        gs = plan.gs
+        for name in plan.scope:
+            spec = gs.specs[name]
+            inst = plan.new_instances[name]
+            with self._cond:
+                # The internal entry exists before any dependant launches,
+                # because services are processed in dependency order.
+                self._ensure_internal_locked(gs, spec, inst, plan.new_internal)
+                ports = {}
+                for dep in spec.requires:
+                    if dep in plan.new_internal:
+                        ports[dep] = plan.new_internal[dep].port
+                    elif dep in gs.internal:
+                        ports[dep] = gs.internal[dep].port
+                    else:
+                        ports[dep] = gs.entries[dep].port
+                payload = json.dumps(ports)
+                child = subprocess.Popen(
+                    [*inst.argv, payload],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                )
+                inst.child = child
+                inst.launcher = gs.name
+                if inst.reserved:
+                    inst.reserved = False
+                    self._reserved -= 1
+                self._nchildren += 1
+                if self._nchildren > self._peak:
+                    self._peak = self._nchildren
+                self._cond.notify_all()
+
+            self._drive_instance(gs, inst)
+
+            with self._cond:
+                ready = inst.state == 'ready' and inst.child is child
+            if not ready:
+                error = inst.error or StartupFailed(
+                    f'{inst.name} rollout candidate did not become ready')
+                raise error
+
+    def _rollout_cutover(self, plan, observe):
+        gs = plan.gs
+        switching = []
+        with self._cond:
+            for name in plan.scope:
+                candidate = plan.new_instances[name]
+                if not candidate.serving():
+                    raise StartupFailed(
+                        f'{name!r} rollout candidate stopped before switch')
+            for name in plan.scope:
+                entry = gs.entries[name]
+                entry.switching = True
+                switching.append(entry)
+                old = plan.old_instances[name]
+                new = plan.new_instances[name]
+                # Rebind the stable public entry and the group's ownership.
+                entry.instance = new
+                new.entry = entry
+                old.entry = None
+                gs.private[name] = new
+                gs.internal[name] = plan.new_internal[name]
+                spec = gs.specs[name]
+                gs.specs[name] = Service(name, new.argv, spec.requires)
+                new.state = 'ready'
+            self._cond.notify_all()
+
+        # The boundary is fixed; third parties may act on this signal even
+        # while requests of the previous generation are still finishing.
+        if observe is not None:
+            try:
+                observe('switching')
+            except Exception:
+                # An observer callback must never break the rollout itself.
+                pass
+
+        with self._cond:
+            for entry in switching:
+                entry.switching = False
+            self._cond.notify_all()
+
+    def _rollout_drain_and_reap(self, plan):
+        with self._cond:
+            # Every forwarded old-generation request finishes before its
+            # backend is reaped; trusted dependency GETs complete within the
+            # request that started them.
+            while any(inst.in_flight for inst in plan.old_instances.values()):
+                self._cond.wait(_POLL_INTERVAL)
+
+        reaps = []
+        for name in reversed(plan.scope):
+            old = plan.old_instances[name]
+            internal = old.internal
+            if internal is not None:
+                # The old generation's private dependency ports stop here;
+                # only old in-flight chains could still be using them and
+                # those have all drained above.
+                internal.close()
+                old.internal = None
+            reaps.append(old)
+        self._shutdown_all(reaps)
+
+    def _rollout_abandon(self, plan):
+        """Reap every candidate after a failed rollout, leaving the old chain."""
+        gs = plan.gs
+        reaps = []
+        with self._cond:
+            for name in plan.scope:
+                candidate = plan.new_instances[name]
+                if candidate.internal is not None:
+                    candidate.internal = None
+                if candidate.reserved:
+                    candidate.reserved = False
+                    self._reserved -= 1
+                if candidate.child is not None:
+                    reaps.append(candidate)
+            self._cond.notify_all()
+        for entry in plan.new_internal.values():
+            entry.close()
+        for inst in reaps:
+            child = inst.child
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+            else:
+                child.wait()
+            child.stdout.close()
+        with self._cond:
+            for inst in reaps:
+                self._nchildren -= 1
             self._cond.notify_all()
 
     # ------------------------------------------------------------------ #
@@ -1396,6 +1754,10 @@ class DeploymentPool:
                 # Stop accepting requests before the backend goes away.
                 entry.close()
                 inst.entry = None
+            internal = inst.internal
+            if internal is not None:
+                internal.close()
+                inst.internal = None
             child = inst.child
             if child is not None:
                 if child.poll() is None:
