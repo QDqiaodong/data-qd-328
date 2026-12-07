@@ -13,7 +13,14 @@ def _wait_gate(path):
         time.sleep(0.02)
 
 
-def run(name, dependencies, marker=None, start_gate=None, announce_gate=None):
+def _wait_while(path):
+    gate = Path(path)
+    while gate.exists():
+        time.sleep(0.02)
+
+
+def run(name, dependencies, marker=None, start_gate=None, announce_gate=None,
+        block_while=None, fail_once=None, fixed_port=0):
     for port in dependencies.values():
         if fetch(port) != (200, b'ready'):
             return 8
@@ -30,7 +37,34 @@ def run(name, dependencies, marker=None, start_gate=None, announce_gate=None):
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            body = b'ready' if self.path == '/ready' else name.encode('ascii')
+            if self.path.startswith('/chain'):
+                # Walk the real dependency entries transitively and report
+                # what is reachable.  Lets an acceptance test prove traffic
+                # round-trips through newly bound processes rather than a
+                # squatter of an old real port.
+                names = [name]
+
+                def walk(ports):
+                    for port in ports.values():
+                        try:
+                            status, body = fetch(port, '/chain')
+                        except (OSError, ValueError):
+                            names.append('?')
+                            continue
+                        if status != 200:
+                            names.append('?')
+                            continue
+                        head, _, rest = body.decode('ascii').partition(':')
+                        names.append(head)
+                        if rest:
+                            names.extend(rest.split(','))
+
+                walk(dependencies)
+                body = ','.join(names).encode('ascii')
+            elif self.path == '/ready':
+                body = b'ready'
+            else:
+                body = name.encode('ascii')
             self.send_response(200)
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
@@ -39,11 +73,18 @@ def run(name, dependencies, marker=None, start_gate=None, announce_gate=None):
         def log_message(self, *_):
             pass
 
-    with HTTPServer(('127.0.0.1', 0), Handler) as server:
+    with HTTPServer(('127.0.0.1', fixed_port), Handler) as server:
         if marker is not None:
             Path(marker).write_text(str(server.server_port), encoding='ascii')
         if announce_gate is not None:
             _wait_gate(announce_gate)
+        if block_while is not None:
+            _wait_while(block_while)
+        if fail_once is not None and Path(fail_once).exists():
+            # A one-shot failure: consume the marker and exit before
+            # announcing, so the caller sees a readiness failure.
+            Path(fail_once).unlink()
+            return 6
         print(server.server_port, flush=True)
         server.serve_forever()
     return 0
@@ -65,4 +106,7 @@ if __name__ == '__main__':
         marker,
         options.get('--gate-start'),
         options.get('--gate-announce'),
+        options.get('--block-while'),
+        options.get('--fail-once'),
+        int(options.get('--port', 0)),
     ))

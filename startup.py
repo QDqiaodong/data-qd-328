@@ -7,6 +7,7 @@ import threading
 import time
 from dataclasses import dataclass
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 _POOL_READY_TIMEOUT = 30.0
@@ -77,10 +78,14 @@ def _recursive_signatures(specs):
     return {name: build(name) for name in specs}
 
 
+_PROXY_TIMEOUT = 2.0
+
+
 class _Instance:
     """One child process, shared between groups or private to a single group."""
     __slots__ = ('signature', 'name', 'argv', 'requires', 'state', 'child',
-                 'port', 'error', 'launcher', 'users', 'reserved')
+                 'port', 'error', 'launcher', 'users', 'reserved', 'entry',
+                 'repairing')
 
     def __init__(self, signature, name, argv, requires):
         self.signature = signature
@@ -96,11 +101,104 @@ class _Instance:
         self.users = set()
         # A capacity slot reserved for this not-yet-launched instance.
         self.reserved = False
+        # Stable public entry (repairable mode only).
+        self.entry = None
+        self.repairing = False
+
+    def serving(self):
+        """True when requests may be forwarded to this instance."""
+        return (self.state == 'ready' and self.child is not None
+                and self.child.poll() is None)
+
+
+class _Entry:
+    """Stable loopback HTTP entry that proxies GET to an instance.
+
+    The entry outlives the real process: repair replaces the backend while
+    callers (and dependants) keep using the same port.  Its health is the
+    health of the bound instance *and* of every entry it actually depends on,
+    so an unrelated live service never masks a dead dependency.
+    """
+
+    def __init__(self, instance, dependencies):
+        self.instance = instance
+        self.dependencies = tuple(dependencies)
+        self.port = None
+        self._server = None
+        self._thread = None
+
+    def start(self):
+        server = _EntryServer(('127.0.0.1', 0), _EntryHandler)
+        server.entry = self
+        self._server = server
+        self.port = server.server_port
+        self._thread = threading.Thread(target=server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def healthy(self):
+        if not self.instance.serving():
+            return False
+        return all(dependency.healthy() for dependency in self.dependencies)
+
+    def close(self):
+        server, thread = self._server, self._thread
+        self._server = self._thread = None
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if thread is not None:
+            thread.join(timeout=2)
+
+
+class _EntryServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class _EntryHandler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.0'
+
+    def do_GET(self):
+        entry = self.server.entry
+        if not entry.healthy():
+            self._reply(503, b'unavailable')
+            return
+        port = entry.instance.port
+        try:
+            client = HTTPConnection('127.0.0.1', port, timeout=_PROXY_TIMEOUT)
+            try:
+                client.request('GET', self.path)
+                with client.getresponse() as response:
+                    status = response.status
+                    body = response.read()
+                    content_type = response.getheader('Content-Type')
+            finally:
+                client.close()
+        except (OSError, ValueError):
+            # The process died between the liveness check and the request.
+            self._reply(503, b'unavailable')
+            return
+        if content_type is None:
+            self._reply(status, body)
+        else:
+            self._reply(status, body, content_type)
+
+    def _reply(self, status, body, content_type=None):
+        self.send_response(status)
+        self.send_header('Content-Length', str(len(body)))
+        if content_type is not None:
+            self.send_header('Content-Type', content_type)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
 
 
 class _GroupState:
     __slots__ = ('name', 'ordered', 'specs', 'signatures', 'shared', 'private',
-                 'state', 'cancel', 'seq', 'claim', 'admitted', 'ports', 'new_instances')
+                 'state', 'cancel', 'seq', 'claim', 'admitted', 'ports', 'new_instances',
+                 'entries')
 
     def __init__(self, name, ordered, signatures, shared, private, seq):
         self.name = name
@@ -117,6 +215,8 @@ class _GroupState:
         self.admitted = False
         self.ports = None
         self.new_instances = ()
+        # Published entries per service name (repairable mode only).
+        self.entries = {}
 
     def instance(self, pool, name):
         if name in self.shared:
@@ -186,11 +286,14 @@ class DeploymentPool:
     and outstanding capacity reservations) never exceed ``max_children``.
     """
 
-    def __init__(self, max_children):
+    def __init__(self, max_children, *, repairable=False):
         if isinstance(max_children, bool) or not isinstance(max_children, int) \
                 or not 1 <= max_children <= _MAX_CHILDREN_CAP:
             raise ValueError('max_children must be an integer between 1 and 32')
+        if not isinstance(repairable, bool):
+            raise ValueError('repairable must be a boolean')
         self._max = max_children
+        self._repairable = repairable
         self._cond = threading.Condition()
         self._instances = {}
         self._groups = {}
@@ -339,6 +442,14 @@ class DeploymentPool:
                         continue
 
                 own = set(id(inst) for inst in gs.new_instances)
+                if self._repairable:
+                    # Any instance already ready must have its stable entry
+                    # before dependants launch with it as their payload; a
+                    # request made later therefore keeps going through the
+                    # proxy even if the backend process is replaced.
+                    for spec in gs.ordered:
+                        if gs.instance(self, spec.name).state == 'ready':
+                            self._ensure_entry_locked(gs, spec)
                 for spec in gs.ordered:
                     inst = gs.instance(self, spec.name)
                     if inst.state == 'ready':
@@ -370,16 +481,29 @@ class DeploymentPool:
                     self._cond.wait(_POLL_INTERVAL)
                     continue
                 if action == 'ready':
+                    if self._repairable:
+                        for spec in gs.ordered:
+                            self._ensure_entry_locked(gs, spec)
+                        gs.ports = {spec.name: gs.entries[spec.name].port
+                                    for spec in gs.ordered}
+                    else:
+                        gs.ports = {spec.name: gs.instance(self, spec.name).port
+                                    for spec in gs.ordered}
                     gs.state = 'ready'
-                    gs.ports = {spec.name: gs.instance(self, spec.name).port
-                                for spec in gs.ordered}
                     self._cond.notify_all()
                     return dict(gs.ports)
                 if action == 'launch':
                     spec, inst = launch
-                    payload = json.dumps({
-                        dep: gs.instance(self, dep).port for dep in spec.requires
-                    })
+                    if self._repairable:
+                        dependency_ports = {
+                            dep: gs.entries[dep].port for dep in spec.requires
+                        }
+                    else:
+                        dependency_ports = {
+                            dep: gs.instance(self, dep).port
+                            for dep in spec.requires
+                        }
+                    payload = json.dumps(dependency_ports)
                     child = subprocess.Popen(
                         [*spec.argv, payload],
                         stdin=subprocess.DEVNULL,
@@ -397,6 +521,20 @@ class DeploymentPool:
                     self._cond.notify_all()
 
             self._drive_instance(gs, launch[1])
+
+    def _ensure_entry_locked(self, gs, spec):
+        """Return the stable published entry for a ready service of ``gs``."""
+        existing = gs.entries.get(spec.name)
+        if existing is not None:
+            return existing
+        inst = gs.instance(self, spec.name)
+        if inst.entry is None:
+            dependencies = [gs.entries[dep] for dep in spec.requires]
+            entry = _Entry(inst, dependencies)
+            entry.start()
+            inst.entry = entry
+        gs.entries[spec.name] = inst.entry
+        return inst.entry
 
     def _launcher_gone_locked(self, name):
         """True when the launcher group was removed or is shutting down."""
@@ -489,6 +627,129 @@ class DeploymentPool:
             self._cond.notify_all()
 
     # ------------------------------------------------------------------ #
+    # Post-deployment repair
+    # ------------------------------------------------------------------ #
+
+    def repair(self, group, service):
+        """Replace one exited instance of a published group, returning ``None``.
+
+        Published entry ports never change: callers that cached them keep
+        using the same proxy, which resumes forwarding to the replacement
+        once it satisfies the normal readiness protocol.
+        """
+        if not isinstance(group, str) or not isinstance(service, str):
+            raise ValueError('group and service must be strings')
+        with self._cond:
+            if not self._repairable:
+                raise ValueError('repair mode is not enabled')
+            gs = self._groups.get(group)
+            if gs is None or gs.state != 'ready':
+                raise ValueError(f'group {group!r} is not published')
+            spec = gs.specs.get(service)
+            if spec is None:
+                raise ValueError(f'{service!r} is not a service of group {group!r}')
+            inst = gs.instance(self, service)
+            if inst.serving():
+                raise ValueError(f'{service!r} is healthy')
+            inst.repairing = True
+            inst.state = 'starting'
+            inst.error = None
+            self._cond.notify_all()
+        try:
+            self._repair_run(gs, spec, inst)
+            return None
+        finally:
+            with self._cond:
+                inst.repairing = False
+                self._cond.notify_all()
+
+    def _repair_run(self, gs, spec, inst):
+        group = gs.name
+        with self._cond:
+            # Reap the process that already exited.  It still held a capacity
+            # slot until now, so account for that before asking for another.
+            old = inst.child
+            if old is not None:
+                old.wait()
+                old.stdout.close()
+                inst.child = None
+                self._nchildren -= 1
+                self._cond.notify_all()
+            # Wait for one free slot without ever releasing the entry: the
+            # blocker keeps every affected entry at 503 meanwhile.  Capacity
+            # is only granted once an exiting process has really left, so
+            # the cap holds even across "about to be reaped" children.
+            deadline = time.monotonic() + _POOL_READY_TIMEOUT
+            while self._max - (self._nchildren + self._reserved) < 1:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    inst.state = 'failed'
+                    inst.error = StartupFailed(
+                        f'{inst.name} repair could not obtain a capacity slot')
+                    self._cond.notify_all()
+                    raise inst.error
+                self._cond.wait(min(_POLL_INTERVAL, remaining))
+            inst.reserved = True
+            self._reserved += 1
+            payload = json.dumps({dep: gs.entries[dep].port
+                                  for dep in spec.requires})
+
+        try:
+            child = subprocess.Popen(
+                [*spec.argv, payload],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+            )
+        except BaseException:
+            with self._cond:
+                if inst.reserved:
+                    inst.reserved = False
+                    self._reserved -= 1
+                self._cond.notify_all()
+            raise
+        with self._cond:
+            inst.child = child
+            inst.launcher = group
+            if inst.reserved:
+                inst.reserved = False
+                self._reserved -= 1
+            self._nchildren += 1
+            if self._nchildren > self._peak:
+                self._peak = self._nchildren
+            self._cond.notify_all()
+
+        self._drive_instance(gs, inst)
+
+        with self._cond:
+            if inst.state == 'ready' and inst.child is child:
+                return
+            error = inst.error or StartupFailed(
+                f'{inst.name} readiness failed')
+            inst.state = 'failed'
+        self._discard_failed_repair(inst, child, error)
+        raise error
+
+    def _discard_failed_repair(self, inst, child, error):
+        """Reap a failed repair candidate while keeping its entry blocked."""
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        else:
+            child.wait()
+        child.stdout.close()
+        with self._cond:
+            if inst.child is child:
+                inst.child = None
+                self._nchildren -= 1
+            inst.state = 'failed'
+            inst.error = error
+            self._cond.notify_all()
+
+    # ------------------------------------------------------------------ #
     # Teardown
     # ------------------------------------------------------------------ #
 
@@ -505,9 +766,8 @@ class DeploymentPool:
                 inst.users.discard(gs.name)
                 if inst.users or inst.state == 'reaping':
                     # Still needed by another group (including one starting).
-                    if inst.child is None and id(inst) in own_ids:
-                        # We were committed to create this shared child but
-                        # never did: hand the reservation to another user.
+                    if inst.child is None and id(inst) in own_ids \
+                            and inst.state == 'starting':
                         transfers.append(inst)
                     continue
             else:
@@ -557,6 +817,11 @@ class DeploymentPool:
     def _shutdown_all(self, instances):
         """Block on reverse-dependency-order shutdown, then release capacity."""
         for inst in instances:
+            entry = inst.entry
+            if entry is not None:
+                # Stop accepting requests before the backend goes away.
+                entry.close()
+                inst.entry = None
             child = inst.child
             if child is not None:
                 if child.poll() is None:

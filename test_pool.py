@@ -1,4 +1,7 @@
 """DeploymentPool acceptance tests using real loopback HTTP services."""
+import os
+import signal
+import subprocess
 import sys
 import threading
 import time
@@ -19,12 +22,17 @@ PY = sys.executable
 
 
 def make_service(name, requires=(), *, marker=None, start_gate=None,
-                 announce_gate=None, variant=None):
+                 announce_gate=None, variant=None, block_while=None,
+                 fail_once=None):
     argv = [PY, '-B', str(FIXTURE)]
     if start_gate is not None:
         argv += ['--gate-start', str(start_gate)]
     if announce_gate is not None:
         argv += ['--gate-announce', str(announce_gate)]
+    if block_while is not None:
+        argv += ['--block-while', str(block_while)]
+    if fail_once is not None:
+        argv += ['--fail-once', str(fail_once)]
     if variant is not None:
         # Only needs to make the argv structurally distinct; it is not a
         # positional marker argument.
@@ -416,6 +424,256 @@ class PoolAcceptanceTests(unittest.TestCase):
         pool.close('g')
         holder[0].join(5)
         self.assertNotIn('error', holder[1])
+
+    def test_repairable_default_mode_matches_contract(self):
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            pool = DeploymentPool(2)
+            ports = pool.start(
+                'prod',
+                (make_service('front', ('base',), marker=tmp / 'front.marker'),
+                 make_service('base', marker=tmp / 'base.marker')),
+                shared=('base',),
+            )
+            # Non-repairable start keeps handing out real announcements.
+            self.assertEqual(ports['base'],
+                             int((tmp / 'base.marker').read_text()))
+            self.assertEqual(ports['front'],
+                             int((tmp / 'front.marker').read_text()))
+            with self.assertRaises(ValueError):
+                pool.repair('prod', 'base')
+            pool.close('prod')
+
+    def test_repair_validation_is_side_effect_free(self):
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            plain = DeploymentPool(2)
+            ports = plain.start('g', (make_service('base'),))
+            with self.assertRaises(ValueError):
+                plain.repair('g', 'base')
+            plain.close('g')
+
+            pool = DeploymentPool(2, repairable=True)
+            ports = pool.start(
+                'g', (make_service('base'),), shared=('base',))
+            with self.assertRaises(ValueError):
+                pool.repair('missing', 'base')
+            with self.assertRaises(ValueError):
+                pool.repair('g', 'missing')
+            with self.assertRaises(ValueError):
+                pool.repair('g', 'base')  # still healthy
+            self.assertEqual(fetch(ports['base']), (200, b'ready'))
+            pool.close('g')
+
+    def test_repair_isolates_and_restores_published_entries(self):
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            pool = DeploymentPool(5, repairable=True)
+            gate = tmp / 'gate'
+            fail_once = tmp / 'fail-once'
+            base_kwargs = {'block_while': gate, 'fail_once': fail_once}
+
+            def deploy(group, *, metrics=False):
+                services = [make_service('base', **base_kwargs),
+                            make_service('worker', ('base',)),
+                            make_service('front', ('worker',))]
+                if metrics:
+                    services.append(make_service('metrics'))
+                return pool.start(group, services, shared=('base', 'worker'))
+
+            blue = deploy('blue', metrics=True)
+            green = deploy('green')
+            self.assertEqual(blue['base'], green['base'])
+            self.assertEqual(blue['worker'], green['worker'])
+            self.assertEqual(pool.peak_children, 5)
+
+            with pool._cond:
+                signatures = pool._groups['blue'].signatures
+                base_inst = pool._instances[signatures['base']]
+                metrics_inst = pool._groups['blue'].private['metrics']
+            base_pid, base_port = base_inst.child.pid, base_inst.port
+            metrics_pid = metrics_inst.child.pid
+            self.assertNotEqual(base_port, blue['base'])
+
+            # Kill the real base; a squatter takes its old real port.
+            os.kill(base_pid, signal.SIGKILL)
+            base_inst.child.wait()
+            squatter = subprocess.Popen(
+                [PY, '-B', str(FIXTURE), '--port', str(base_port),
+                 'squatter', '{}'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            )
+            try:
+                wait_until(lambda: _ready_or_false(base_port))
+                metrics_port = blue['metrics']
+                self.assertEqual(fetch(metrics_port, '/identity'),
+                                 (200, b'metrics'))
+                # Both fronts fail even their own identity request.
+                self.assertEqual(fetch(blue['front'], '/identity')[0], 503)
+                self.assertEqual(fetch(green['front'], '/identity')[0], 503)
+                self.assertEqual(fetch(blue['base'], '/identity')[0], 503)
+                self.assertNotEqual(fetch(metrics_port, '/identity')[0], 503)
+
+                # First repair candidate blocks before announcing: the gate
+                # exists and keeps the candidate from publishing.
+                fail_once.write_text('fail')
+                gate.write_text('block')
+                result = {}
+                thread = threading.Thread(
+                    target=lambda: result.setdefault(
+                        'r', _call(pool.repair, 'blue', 'base')))
+                thread.start()
+                time.sleep(0.5)
+                self.assertEqual(fetch(metrics_port, '/identity'),
+                                 (200, b'metrics'))
+                self.assertEqual(fetch(blue['front'], '/identity')[0], 503)
+                gate.unlink()  # release: the candidate then fails once
+                thread.join(10)
+                self.assertIsInstance(result['r'], StartupFailed)
+                self.assertEqual(fetch(blue['front'], '/identity')[0], 503)
+                self.assertEqual(fetch(green['front'], '/identity')[0], 503)
+                self.assertEqual(fetch(metrics_port, '/identity'),
+                                 (200, b'metrics'))
+
+                # Retry succeeds; the same published entries come back.
+                result = {}
+                thread = threading.Thread(
+                    target=lambda: result.setdefault(
+                        'r', _call(pool.repair, 'blue', 'base')))
+                thread.start()
+                thread.join(10)
+                self.assertIsNone(result['r'])
+                self.assertEqual(fetch(blue['front'], '/identity'),
+                                 (200, b'front'))
+                self.assertEqual(fetch(green['front'], '/identity'),
+                                 (200, b'front'))
+                for ports in (blue, green):
+                    body = fetch(ports['front'], '/chain')[1]
+                    # Layer by layer through the published entries.
+                    self.assertEqual(body, b'front,worker,base')
+                with pool._cond:
+                    replaced = pool._instances[signatures['base']]
+                self.assertNotEqual(replaced.child.pid, base_pid)
+                self.assertIsNone(replaced.child.poll())
+                self.assertNotEqual(replaced.port, base_port)
+                # The squatter's identity never appears on any entry, and
+                # metrics still runs in its original process.
+                self.assertEqual(fetch(base_port, '/identity'),
+                                 (200, b'squatter'))
+                self.assertEqual(fetch(blue['base'], '/identity'),
+                                 (200, b'base'))
+                self.assertNotEqual(fetch(blue['base'], '/identity')[0], 503)
+                self.assertEqual(metrics_inst.child.pid, metrics_pid)
+                self.assertTrue(metrics_inst.child.poll() is None)
+                self.assertEqual(pool.peak_children, 5)
+            finally:
+                squatter.terminate()
+                squatter.wait()
+
+            # Closing blue leaves green's chain live on shared entries.
+            pool.close('blue')
+            self.assertEqual(fetch(green['front'], '/chain')[0], 200)
+            self.assertEqual(fetch(green['front'], '/identity'),
+                             (200, b'front'))
+            self.assertEqual(fetch(green['worker'], '/identity'),
+                             (200, b'worker'))
+            self.assertLessEqual(pool.peak_children, 5)
+            pool.close('green')
+            for port in (green['base'], green['worker'], green['front']):
+                with self.assertRaises(ConnectionRefusedError):
+                    fetch(port)
+
+    def test_isolation_follows_bound_instance_not_name_or_group(self):
+        """A same-named private instance in another group stays untouched."""
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            pool = DeploymentPool(4, repairable=True)
+
+            def private_chain(group):
+                return pool.start(
+                    group,
+                    (make_service('base', variant=group, marker=tmp / group),
+                     make_service('front', ('base',), variant=group)),
+                )
+
+            one = private_chain('one')
+            two = private_chain('two')
+            self.assertNotEqual(one['base'], two['base'])
+
+            base_one = int((tmp / 'one').read_text())
+            with pool._cond:
+                inst_one = pool._groups['one'].private['base']
+                inst_two = pool._groups['two'].private['base']
+            os.kill(inst_one.child.pid, signal.SIGKILL)
+            wait_until(lambda: inst_one.child.poll() is not None)
+
+            # Only group one's bound chain fails; the same-named base of
+            # group two and its front keep serving.
+            self.assertEqual(fetch(one['front'], '/identity')[0], 503)
+            self.assertEqual(fetch(two['front'], '/identity'), (200, b'front'))
+            self.assertEqual(fetch(two['base'], '/identity'), (200, b'base'))
+            self.assertIsNone(inst_two.child.poll())
+
+            self.assertIsNone(pool.repair('one', 'base'))
+            self.assertEqual(fetch(one['front'], '/identity'), (200, b'front'))
+            self.assertEqual(fetch(two['front'], '/identity'), (200, b'front'))
+            self.assertLessEqual(pool.peak_children, 4)
+            pool.close('one')
+            pool.close('two')
+
+    def test_repair_never_exceeds_capacity(self):
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            pool = DeploymentPool(2, repairable=True)
+
+            def chain(name, gate):
+                return (make_service(name, block_while=gate),
+                        make_service(name + '-front', (name,)))
+
+            gate = tmp / 'gate'
+            ports = pool.start('g', chain('a', gate))
+            self.assertEqual(pool.peak_children, 2)
+            with pool._cond:
+                inst = pool._groups['g'].private['a']
+            os.kill(inst.child.pid, signal.SIGKILL)
+            wait_until(lambda: inst.child.poll() is not None)
+            self.assertEqual(fetch(ports['a'], '/identity')[0], 503)
+
+            gate.write_text('block')
+            observer = run_in_thread(lambda: _call(pool.repair, 'g', 'a'))
+            time.sleep(0.4)
+            # The exiting child still holds a slot; the blocked candidate
+            # cannot push live children past the cap, so repair waits.
+            live = _live_children(pool)
+            self.assertLessEqual(live, 2)
+            gate.unlink()
+            observer[0].join(10)
+            self.assertIsNone(observer[1]['value'])
+            self.assertLessEqual(pool.peak_children, 2)
+            self.assertEqual(fetch(ports['a'], '/identity'), (200, b'a'))
+            self.assertEqual(fetch(ports['a-front'], '/identity'),
+                             (200, b'a-front'))
+            pool.close('g')
+
+
+def _live_children(pool):
+    with pool._cond:
+        return sum(1 for inst in pool._debug_instances()
+                   if inst.child is not None and inst.child.poll() is None)
+
+
+def _ready_or_false(port):
+    try:
+        return fetch(port) == (200, b'ready')
+    except OSError:
+        return False
+
+
+def _call(function, *args):
+    try:
+        return function(*args)
+    except BaseException as error:  # noqa: BLE001 - transport across threads
+        return error
 
 
 if __name__ == '__main__':
