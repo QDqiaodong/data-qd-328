@@ -1,8 +1,11 @@
 """Start a service group by dependency readiness and roll back a failed startup."""
+import atexit
 import json
 import os
 import selectors
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -15,6 +18,20 @@ _POLL_INTERVAL = 0.25
 _MAX_GROUPS = 16
 _MAX_SERVICES = 16
 _MAX_CHILDREN_CAP = 32
+
+# Rate-limited object download limits.
+_DOWNLOAD_PREFIX = '/download/'
+_MAX_OBJECT_BYTES = 16 * 1024 * 1024
+_MAX_BATCHES = 4
+_MAX_READERS_PER_BATCH = 8
+_MAX_UPSTREAM_PER_BATCH = 2
+_BATCH_MEMORY_CAP = 256 * 1024
+# The pump may briefly hold one chunk alongside bytes checked out by readers;
+# readers budget for that so the combined total never exceeds the cap.
+_PUMP_CHUNK = 8192
+_READER_MEMORY_CAP = _BATCH_MEMORY_CAP - _PUMP_CHUNK
+_POOL_SPOOL_CAP = 64 * 1024 * 1024
+_PROXY_READ_TIMEOUT = 30.0
 
 
 @dataclass(frozen=True)
@@ -118,11 +135,16 @@ class _Entry:
     callers (and dependants) keep using the same port.  Its health is the
     health of the bound instance *and* of every entry it actually depends on,
     so an unrelated live service never masks a dead dependency.
+
+    With ``downloads`` enabled, GETs below ``/download/`` are coalesced and
+    streamed by the pool's download manager instead of being buffered whole.
     """
 
-    def __init__(self, instance, dependencies):
+    def __init__(self, instance, dependencies, downloads=False, manager=None):
         self.instance = instance
         self.dependencies = tuple(dependencies)
+        self.downloads = downloads
+        self.manager = manager
         self.port = None
         self._server = None
         self._thread = None
@@ -160,6 +182,10 @@ class _EntryHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         entry = self.server.entry
+        if entry.downloads and self.path.split('?', 1)[0].startswith(
+                _DOWNLOAD_PREFIX):
+            entry.manager.handle(self, entry)
+            return
         if not entry.healthy():
             self._reply(503, b'unavailable')
             return
@@ -183,6 +209,10 @@ class _EntryHandler(BaseHTTPRequestHandler):
         else:
             self._reply(status, body, content_type)
 
+    def do_HEAD(self):
+        # Only GET is part of the published contract.
+        self._reply(501, b'not implemented')
+
     def _reply(self, status, body, content_type=None):
         self.send_response(status)
         self.send_header('Content-Length', str(len(body)))
@@ -193,6 +223,535 @@ class _EntryHandler(BaseHTTPRequestHandler):
 
     def log_message(self, *_):
         pass
+
+
+class _SourceUnavailable(OSError):
+    """The bound instance (or a real dependency) cannot answer right now."""
+
+
+class _SourceProtocolError(RuntimeError):
+    """The origin answered, but violated the object download protocol."""
+
+
+class _BatchBroken(RuntimeError):
+    """The shared upstream ended before the object was fully captured."""
+
+
+def _single_strong_tag(header_value):
+    """Return one strong entity-tag from If-Match, or None for anything else."""
+    value = header_value.strip()
+    if not value or ',' in header_value or header_value.startswith('W/') \
+            or value == '*' or not value.startswith('"') or not value.endswith('"'):
+        return None
+    return value
+
+
+def _open_source(port, method, path, headers):
+    client = HTTPConnection('127.0.0.1', port, timeout=_PROXY_READ_TIMEOUT)
+    try:
+        client.request(method, path, headers=headers)
+        response = client.getresponse()
+    except OSError as error:
+        client.close()
+        raise _SourceUnavailable(str(error)) from error
+    return client, response
+
+
+def _head_object(port, path):
+    """Probe the origin: 200 HEAD with a strong ETag and a definite length."""
+    client, response = _open_source(port, 'HEAD', path, {})
+    try:
+        status = response.status
+        etag = response.getheader('ETag')
+        length_raw = response.getheader('Content-Length')
+        response.read()
+    finally:
+        client.close()
+    if status != 200:
+        raise _SourceProtocolError(f'HEAD answered {status}, expected 200')
+    if etag is None or etag.startswith('W/') or not etag.startswith('"'):
+        raise _SourceProtocolError('HEAD lacks a strong ETag')
+    try:
+        length = int(length_raw)
+    except (TypeError, ValueError):
+        raise _SourceProtocolError('HEAD lacks a definite Content-Length')
+    if not 0 <= length <= _MAX_OBJECT_BYTES:
+        raise _SourceProtocolError('object is larger than 16 MiB')
+    return etag, length
+
+
+class _DownloadManager:
+    """Pool-wide admission, coalescing and accounting for object downloads."""
+
+    def __init__(self, cond):
+        self._cond = cond
+        self._batches = {}
+        self._spool_root = tempfile.mkdtemp(prefix='deployment-pool-spool-')
+        self._spool_bytes = 0
+        self._peak_spool = 0
+        self._peak_body = 0
+        atexit.register(shutil.rmtree, self._spool_root, True)
+
+    def handle(self, handler, entry):
+        if not entry.healthy():
+            handler._reply(503, b'unavailable')
+            return
+        requested = handler.headers.get('If-Match')
+        if requested is not None:
+            requested = _single_strong_tag(requested)
+            if requested is None:
+                handler._reply(400, b'unsupported If-Match header')
+                return
+        instance = entry.instance
+        try:
+            current_etag, length = _head_object(instance.port, handler.path)
+        except _SourceUnavailable:
+            handler._reply(503, b'unavailable')
+            return
+        except _SourceProtocolError:
+            handler._reply(502, b'bad gateway')
+            return
+        if requested is not None and requested != current_etag:
+            # Never send object bytes for a version the caller did not ask for.
+            handler._reply(412, b'precondition failed')
+            return
+
+        with self._cond:
+            key = (instance, handler.path, current_etag)
+            batch = self._batches.get(key)
+            if batch is None:
+                if len(self._batches) >= _MAX_BATCHES:
+                    handler._reply(429, b'too many download batches')
+                    return
+                if self._spool_bytes >= _POOL_SPOOL_CAP:
+                    handler._reply(429, b'spool capacity exhausted')
+                    return
+                batch = _DownloadBatch(key, instance, handler.path,
+                                       current_etag, length, self)
+                self._batches[key] = batch
+            elif len(batch.readers) >= _MAX_READERS_PER_BATCH:
+                handler._reply(429, b'download batch is full')
+                return
+            reader = batch.attach_reader()
+        try:
+            try:
+                batch.serve(handler, reader)
+            except (OSError, _BatchBroken, _SourceProtocolError,
+                    _SourceUnavailable):
+                # Already started: dropping the socket ends the response.
+                # Pre-start failures are answered in full by serve().
+                handler.close_connection = True
+        finally:
+            self._release(batch, reader)
+
+    def note_body(self, size):
+        if size > self._peak_body:
+            self._peak_body = size
+
+    def note_spool(self, size):
+        self._spool_bytes += size
+        if self._spool_bytes > self._peak_spool:
+            self._peak_spool = self._spool_bytes
+
+    def _release(self, batch, reader):
+        with self._cond:
+            batch.readers.pop(reader.ident, None)
+            if not batch.readers and not batch.removed:
+                # The last reader leaves: nothing may keep fetching or spooling.
+                batch.removed = True
+                self._batches.pop(batch.key, None)
+                batch.teardown_locked()
+
+    def stats(self):
+        with self._cond:
+            return {
+                'active_transfers': len(self._batches),
+                'peak_body_bytes': self._peak_body,
+                'peak_spool_bytes': self._peak_spool,
+            }
+
+
+class _DownloadReader:
+    __slots__ = ('ident', 'pos', 'held', 'reread_used', 'headers_sent')
+
+    def __init__(self, ident):
+        self.ident = ident
+        self.pos = 0
+        self.held = 0
+        self.reread_used = False
+        self.headers_sent = False
+
+
+class _DownloadBatch:
+    """One coalesced upstream object capture shared by up to eight readers.
+
+    The pump streams the origin body into an unlinked spool file while every
+    reader serves its own byte range out of that spool.  Body bytes held in
+    proxy memory (pump chunks in flight plus checked-out reader chunks) are
+    capped at ``_BATCH_MEMORY_CAP``; kernel socket buffers do not count.
+    """
+
+    _next_id = 0
+
+    def __init__(self, key, instance, path, etag, length, manager):
+        self.key = key
+        self.instance = instance
+        self.path = path
+        self.etag = etag
+        self.length = length
+        self.manager = manager
+        cond = manager._cond
+        self._cond = cond
+        spool_path = os.path.join(manager._spool_root, f'batch-{id(self)}.tmp')
+        self.fd = os.open(spool_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        os.unlink(spool_path)
+        self.readers = {}
+        self.total = 0
+        self.memory = 0
+        self.pump_memory = 0
+        self.peak_body = 0
+        self.headers_ready = False
+        self.complete = False
+        self.fatal = False
+        self.fatal_status = 502
+        self.removed = False
+        self.upstream_slots = _MAX_UPSTREAM_PER_BATCH
+        self.client = None
+        self.response = None
+        self._next_reader = 0
+        thread = threading.Thread(target=self._pump, name='download-pump',
+                                  daemon=True)
+        with cond:
+            type(self)._next_id += 1
+            self.pump_thread = thread
+        thread.start()
+
+    # ------------------------------------------------------------------ #
+    # Reader side
+    # ------------------------------------------------------------------ #
+
+    def attach_reader(self):
+        ident = self._next_reader
+        self._next_reader += 1
+        reader = _DownloadReader(ident)
+        self.readers[ident] = reader
+        return reader
+
+    def serve(self, handler, reader):
+        cond = self._cond
+        with cond:
+            while not self.headers_ready and not self.fatal:
+                cond.wait(_POLL_INTERVAL)
+            # A protocol violation discovered before any object byte flowed is
+            # answered in full; a transport failure can still be repaired for
+            # this reader by a validated range re-read from its position.
+            if self.fatal and self.fatal_status == 502:
+                handler._reply(502, b'bad gateway')
+                return
+        handler.send_response(200)
+        handler.send_header('ETag', self.etag)
+        handler.send_header('Content-Length', str(self.length))
+        handler.end_headers()
+        reader.headers_sent = True
+        wfile = handler.wfile
+        while True:
+            try:
+                chunk = self._take_chunk(reader)
+            except _BatchBroken:
+                # The shared capture cannot continue; finish this one reader
+                # with a validated single-range re-read, or drop the response.
+                self._range_reread(wfile, reader)
+                return
+            if chunk is None:
+                return
+            wfile.write(chunk)
+            with cond:
+                reader.held -= len(chunk)
+                self.memory -= len(chunk)
+                cond.notify_all()
+
+    def _take_chunk(self, reader):
+        """Return the next spooled chunk for this reader, or None at the end.
+
+        Memory accounting covers only bytes physically present in the proxy:
+        a reader reserves headroom, copies its chunk out of the spool and
+        releases the reservation only after the bytes have been written to
+        its socket.  A reader that stops writing waits here but never blocks
+        the pump or the other readers' sockets.
+        """
+        cond = self._cond
+        with cond:
+            while reader.pos >= self.total and not self.complete and not self.fatal:
+                cond.wait(_POLL_INTERVAL)
+            if reader.pos >= self.total:
+                if self.complete and reader.pos >= self.length:
+                    return None
+                raise _BatchBroken('origin stream ended before the object')
+            want = min(_PUMP_CHUNK, self.total - reader.pos)
+            # Wait for headroom drained by other readers.  The pump's own
+            # chunk is excluded from this gate so a blocked reader can never
+            # stop the shared upstream capture.
+            while (self.memory - self.pump_memory) + want \
+                    > _READER_MEMORY_CAP and not self.fatal:
+                cond.wait(_POLL_INTERVAL)
+            if self.fatal and reader.pos >= self.total:
+                raise _BatchBroken('origin stream failed')
+            self.memory += want
+            reader.held += want
+            self._track_memory_locked()
+        try:
+            data = os.pread(self.fd, want, reader.pos)
+        except OSError:
+            with cond:
+                reader.held -= want
+                self.memory -= want
+                cond.notify_all()
+            raise
+        if not data:
+            with cond:
+                reader.held -= want
+                self.memory -= want
+                cond.notify_all()
+            raise _BatchBroken('spool read failed')
+        with cond:
+            delta = len(data) - want
+            reader.held += delta
+            self.memory += delta
+            reader.pos += len(data)
+        return data
+
+    def _range_reread(self, wfile, reader):
+        """Re-read the missed suffix with one closed-interval Range GET."""
+        cond = self._cond
+        if reader.reread_used or reader.pos >= self.length:
+            raise _BatchBroken('no validated re-read is possible')
+        reader.reread_used = True
+        with cond:
+            while self.upstream_slots <= 0 and not self.removed:
+                cond.wait(_POLL_INTERVAL)
+            if self.removed:
+                raise _BatchBroken('batch released')
+            self.upstream_slots -= 1
+        start = reader.pos
+        headers = {
+            'Range': f'bytes={start}-{self.length - 1}',
+            'If-Match': self.etag,
+        }
+        client = None
+        try:
+            client, response = _open_source(self.instance.port, 'GET',
+                                            self.path, headers)
+            if response.status != 206:
+                raise _SourceProtocolError(f'range GET answered {response.status}')
+            etag = response.getheader('ETag')
+            if etag != self.etag or etag.startswith('W/'):
+                raise _SourceProtocolError('range GET returned a foreign ETag')
+            content_range = response.getheader('Content-Range')
+            if not self._valid_content_range(content_range, start):
+                raise _SourceProtocolError('range GET returned a bad range')
+            delivered = self._stream_reread(wfile, reader, response, start)
+            if delivered != self.length - start:
+                raise _BatchBroken('range re-read did not complete the object')
+            reader.pos = self.length
+        finally:
+            if client is not None:
+                client.close()
+            with cond:
+                self.upstream_slots += 1
+                cond.notify_all()
+
+    def _stream_reread(self, wfile, reader, response, start):
+        cond = self._cond
+        delivered = 0
+        while True:
+            with cond:
+                # Same reader-side headroom rule as the spool path: the
+                # re-reader only contends with other readers' held bytes.
+                while (self.memory - self.pump_memory) + _PUMP_CHUNK \
+                        > _READER_MEMORY_CAP and not self.removed:
+                    cond.wait(_POLL_INTERVAL)
+                if self.removed:
+                    raise _BatchBroken('batch released')
+            try:
+                chunk = response.read(_PUMP_CHUNK)
+            except OSError as error:
+                raise _BatchBroken('range re-read interrupted') from error
+            if not chunk:
+                return delivered
+            size = len(chunk)
+            with cond:
+                self.memory += size
+                reader.held += size
+                self._track_memory_locked()
+            try:
+                wfile.write(chunk)
+                delivered += size
+            finally:
+                with cond:
+                    reader.held -= size
+                    self.memory -= size
+                    cond.notify_all()
+
+    def _valid_content_range(self, value, start):
+        if not value or not value.startswith('bytes '):
+            return False
+        try:
+            span, _, total = value[len('bytes '):].partition('/')
+            first, _, last = span.partition('-')
+            return int(first) == start and int(last) == self.length - 1 \
+                and int(total) == self.length
+        except ValueError:
+            return False
+
+    # ------------------------------------------------------------------ #
+    # Upstream pump: one full GET per batch, captured into the spool
+    # ------------------------------------------------------------------ #
+
+    def _pump(self):
+        cond = self._cond
+        client = None
+        held_slot = False
+        try:
+            with cond:
+                while self.upstream_slots <= 0 and not self.removed:
+                    cond.wait(_POLL_INTERVAL)
+                if self.removed:
+                    return
+                self.upstream_slots -= 1
+                held_slot = True
+            client, response = _open_source(
+                self.instance.port, 'GET', self.path,
+                {'If-Match': self.etag})
+            status = response.status
+            etag = response.getheader('ETag')
+            length_raw = response.getheader('Content-Length')
+            if status != 200:
+                raise _SourceProtocolError(f'GET answered {status}')
+            if etag != self.etag or etag.startswith('W/'):
+                raise _SourceProtocolError('GET returned a foreign ETag')
+            try:
+                length = int(length_raw)
+            except (TypeError, ValueError):
+                raise _SourceProtocolError('GET lacks a definite length')
+            if length != self.length:
+                raise _SourceProtocolError('GET length differs from HEAD')
+            with cond:
+                if self.removed:
+                    return
+                self.client = client
+                self.response = response
+                self.headers_ready = True
+                cond.notify_all()
+            self._pump_body(cond, response)
+        except _SourceUnavailable:
+            self._fail_locked(503)
+        except (_SourceProtocolError, ValueError):
+            self._fail_locked(502)
+        except OSError:
+            # Mid-stream connection loss: pre-start readers get 503, started
+            # responses are simply disconnected.
+            self._fail_locked(503)
+        finally:
+            if client is not None and self.client is not client:
+                client.close()
+            if held_slot:
+                with cond:
+                    self.upstream_slots += 1
+                    cond.notify_all()
+
+    def _pump_body(self, cond, response):
+        # Test hook: break the shared capture after this many body bytes, so
+        # a lagging reader must validate and use a 206 range re-read.
+        break_after = int(os.environ.get('_POOL_TEST_BREAK_AFTER', '0') or 0)
+        while True:
+            with cond:
+                # The pump's own in-flight chunk is the only thing it gates
+                # on: readers' held bytes must not stall the shared capture,
+                # and one chunk never approaches the batch cap by itself.
+                while self.pump_memory + _PUMP_CHUNK > _BATCH_MEMORY_CAP \
+                        and not self.removed:
+                    cond.wait(_POLL_INTERVAL)
+                if self.removed:
+                    return
+            try:
+                chunk = response.read(_PUMP_CHUNK)
+            except OSError:
+                self._fail_locked(503)
+                return
+            if not chunk:
+                with cond:
+                    if self.total != self.length:
+                        self._fail_locked(502)
+                        return
+                    self.complete = True
+                    cond.notify_all()
+                return
+            size = len(chunk)
+            with cond:
+                # Briefly hold the chunk in proxy memory while it lands in
+                # the spool; readers cannot double-count these bytes because
+                # their gate excludes pump_memory.
+                self.pump_memory += size
+                self.memory += size
+                self._track_memory_locked()
+            try:
+                os.write(self.fd, chunk)
+            except OSError:
+                with cond:
+                    self.pump_memory -= size
+                    self.memory -= size
+                self._fail_locked(502)
+                return
+            with cond:
+                self.pump_memory -= size
+                self.memory -= size
+                self.total += size
+                self.manager.note_spool(size)
+                if break_after and self.total >= break_after:
+                    self._fail_locked(503)
+                    return
+                cond.notify_all()
+
+    # ------------------------------------------------------------------ #
+    # Bookkeeping and teardown
+    # ------------------------------------------------------------------ #
+
+    def _track_memory_locked(self):
+        if self.memory > self.peak_body:
+            self.peak_body = self.memory
+        self.manager.note_body(self.memory)
+
+    def _fail_locked(self, status):
+        with self._cond:
+            if self.removed or self.complete:
+                return
+            self.fatal = True
+            self.fatal_status = status
+            self._cond.notify_all()
+
+    def teardown_locked(self):
+        """Close every upstream resource and release the spooled body."""
+        client, response = self.client, self.response
+        self.client = self.response = None
+        self._cond.notify_all()
+        if response is not None:
+            try:
+                response.close()
+            except OSError:
+                pass
+        if client is not None:
+            try:
+                client.close()
+            except OSError:
+                pass
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        spool = self.total
+        if spool:
+            self.manager._spool_bytes -= spool
+        self.manager._cond.notify_all()
 
 
 class _GroupState:
@@ -286,14 +845,19 @@ class DeploymentPool:
     and outstanding capacity reservations) never exceed ``max_children``.
     """
 
-    def __init__(self, max_children, *, repairable=False):
+    def __init__(self, max_children, *, repairable=False, downloads=False):
         if isinstance(max_children, bool) or not isinstance(max_children, int) \
                 or not 1 <= max_children <= _MAX_CHILDREN_CAP:
             raise ValueError('max_children must be an integer between 1 and 32')
         if not isinstance(repairable, bool):
             raise ValueError('repairable must be a boolean')
+        if not isinstance(downloads, bool):
+            raise ValueError('downloads must be a boolean')
+        if downloads and not repairable:
+            raise ValueError('downloads requires repairable mode')
         self._max = max_children
         self._repairable = repairable
+        self._downloads = downloads
         self._cond = threading.Condition()
         self._instances = {}
         self._groups = {}
@@ -301,6 +865,14 @@ class DeploymentPool:
         self._reserved = 0
         self._peak = 0
         self._seq = 0
+        self._download_manager = (
+            _DownloadManager(self._cond) if downloads else None)
+
+    def download_stats(self):
+        """Report coalesced download activity for this pool."""
+        if self._download_manager is None:
+            raise ValueError('download mode is not enabled')
+        return self._download_manager.stats()
 
     @property
     def peak_children(self):
@@ -530,7 +1102,9 @@ class DeploymentPool:
         inst = gs.instance(self, spec.name)
         if inst.entry is None:
             dependencies = [gs.entries[dep] for dep in spec.requires]
-            entry = _Entry(inst, dependencies)
+            entry = _Entry(inst, dependencies,
+                           downloads=self._downloads,
+                           manager=self._download_manager)
             entry.start()
             inst.entry = entry
         gs.entries[spec.name] = inst.entry
