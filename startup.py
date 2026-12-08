@@ -2,12 +2,14 @@
 import atexit
 import json
 import os
+import secrets
 import selectors
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +20,16 @@ _POLL_INTERVAL = 0.25
 _MAX_GROUPS = 16
 _MAX_SERVICES = 16
 _MAX_CHILDREN_CAP = 32
+
+# Traffic-protected call chains.
+_TRAFFIC_MAX_CHAINS = 32
+_TRAFFIC_LIMIT_MIN = 1
+_TRAFFIC_LIMIT_MAX = 8
+_TRAFFIC_FANOUT_MIN = 1
+_TRAFFIC_FANOUT_MAX = 4
+_TRAFFIC_PROXY_TIMEOUT = 30.0
+_TRAFFIC_DRAIN_TIMEOUT = 45.0
+_TRAFFIC_HEADER = 'X-Pool-Call'
 
 # Rate-limited object download limits.
 _DOWNLOAD_PREFIX = '/download/'
@@ -105,7 +117,8 @@ class _Instance:
     """One child process, shared between groups or private to a single group."""
     __slots__ = ('signature', 'name', 'argv', 'requires', 'state', 'child',
                  'port', 'error', 'launcher', 'users', 'reserved', 'entry',
-                 'repairing', 'internal', 'in_flight')
+                 'repairing', 'internal', 'in_flight',
+                 'traffic_limit', 'traffic_fanout', 'traffic_entry')
 
     def __init__(self, signature, name, argv, requires):
         self.signature = signature
@@ -129,6 +142,13 @@ class _Instance:
         self.internal = None
         # Requests currently being forwarded to this instance.
         self.in_flight = 0
+        # Traffic mode: the source-process GET concurrency cap (1..8) and the
+        # declared per-edge inner-GET fanout {dependency name: 1..4}.
+        self.traffic_limit = None
+        self.traffic_fanout = None
+        # Credential-enforcing dependency entry handed to this instance's
+        # direct callers in traffic mode.
+        self.traffic_entry = None
 
     def serving(self):
         """True when requests may be forwarded to this instance."""
@@ -154,7 +174,8 @@ class _Entry:
     """
 
     def __init__(self, instance, dependencies, downloads=False, manager=None,
-                 cond=None, rollout=False):
+                 cond=None, rollout=False, traffic_guard=None,
+                 traffic_strict=False):
         self.instance = instance
         self.dependencies = tuple(dependencies)
         self.downloads = downloads
@@ -165,6 +186,14 @@ class _Entry:
         self._cond = cond
         self.rollout = rollout
         self.switching = False
+        # Traffic mode: when a guard is attached every GET is governed by the
+        # call-chain admission / credential protocol.  A strict entry is the
+        # dependency-facing listener handed to source processes: every data
+        # GET must carry a live, correctly bound X-Pool-Call credential.
+        self.traffic_guard = traffic_guard
+        self.traffic_strict = traffic_strict
+        # Traffic handler legs currently active on this entry.
+        self.traffic_active = 0
 
     def start(self):
         server = _EntryServer(('127.0.0.1', 0), _EntryHandler)
@@ -212,6 +241,9 @@ class _EntryHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         entry = self.server.entry
+        if entry.traffic_guard is not None:
+            self._do_traffic_get(entry)
+            return
         if entry.downloads and self.path.split('?', 1)[0].startswith(
                 _DOWNLOAD_PREFIX):
             entry.manager.handle(self, entry)
@@ -258,6 +290,127 @@ class _EntryHandler(BaseHTTPRequestHandler):
             self._reply(status, body)
         else:
             self._reply(status, body, content_type)
+
+    # ------------------------------------------------------------------ #
+    # Traffic-protected call chains
+    # ------------------------------------------------------------------ #
+
+    def _do_traffic_get(self, entry):
+        if entry.traffic_strict:
+            # The dependency-facing listener only serves credentialed inner
+            # calls.  The startup readiness probes use plain GET /ready and
+            # are explicitly exempted.
+            token = self.headers.get(_TRAFFIC_HEADER)
+            if token is None:
+                if self.path.split('?', 1)[0] == '/ready':
+                    self._forward(entry, entry.instance)
+                    return
+                self._traffic_reply(403, b'forbidden')
+                return
+            self._traffic_inner(entry, token)
+            return
+        # A published public entry handles every GET as a fresh external call
+        # chain.  Any X-Pool-Call the caller supplied itself is never used as
+        # a credential; the forwarded origin GET carries a newly minted hop
+        # token instead.
+        self._traffic_public(entry)
+
+    def _traffic_public(self, entry):
+        guard = entry.traffic_guard
+        if not entry.healthy():
+            self._traffic_reply(503, b'unavailable')
+            return
+        try:
+            admission = guard.admit(entry)
+        except _TrafficReject as reject:
+            self._traffic_reply(reject.status, reject.body)
+            return
+        self._traffic_bump(entry, 1)
+        token = None
+        try:
+            token = guard.issue_token(entry.instance, admission.chain_id)
+            with entry._cond:
+                entry.instance.in_flight += 1
+            try:
+                self._traffic_forward(entry, entry.instance, token)
+            finally:
+                with entry._cond:
+                    entry.instance.in_flight -= 1
+                    entry._cond.notify_all()
+        finally:
+            if token is not None:
+                guard.revoke_token(token)
+            guard.release(admission)
+            self._traffic_bump(entry, -1)
+
+    def _traffic_inner(self, entry, token):
+        guard = entry.traffic_guard
+        try:
+            credential, fanout = guard.authenticate(token, entry)
+        except _TrafficDeny as deny:
+            self._traffic_reply(deny.status, deny.body)
+            return
+        try:
+            edge_key = guard.enter_edge(credential, entry.instance, fanout)
+        except _TrafficDeny as deny:
+            self._traffic_reply(deny.status, deny.body)
+            return
+        self._traffic_bump(entry, 1)
+        hop_token = None
+        try:
+            if not entry.instance.serving():
+                self._traffic_reply(503, b'unavailable')
+                return
+            hop_token = guard.issue_token(entry.instance, credential.chain_id)
+            with entry._cond:
+                entry.instance.in_flight += 1
+            try:
+                self._traffic_forward(entry, entry.instance, hop_token)
+            finally:
+                with entry._cond:
+                    entry.instance.in_flight -= 1
+                    entry._cond.notify_all()
+        finally:
+            if hop_token is not None:
+                guard.revoke_token(hop_token)
+            guard.leave_edge(edge_key)
+            self._traffic_bump(entry, -1)
+
+    def _traffic_forward(self, entry, inst, token):
+        """Forward the original path/query to the real instance, injecting the
+        hop credential that the source process may forward to its deps."""
+        try:
+            client = HTTPConnection('127.0.0.1', inst.port,
+                                   timeout=_TRAFFIC_PROXY_TIMEOUT)
+            try:
+                client.request('GET', self.path,
+                               headers={_TRAFFIC_HEADER: token})
+                with client.getresponse() as response:
+                    status = response.status
+                    body = response.read()
+                    content_type = response.getheader('Content-Type')
+            finally:
+                client.close()
+        except (OSError, ValueError):
+            self._traffic_reply(503, b'unavailable')
+            return
+        self._traffic_reply(status, body, content_type)
+
+    def _traffic_bump(self, entry, delta):
+        cond = entry._cond
+        if cond is None:
+            return
+        with cond:
+            entry.traffic_active += delta
+            cond.notify_all()
+
+    def _traffic_reply(self, status, body, content_type=None):
+        try:
+            self._reply(status, body, content_type)
+        except OSError:
+            # The external connection (or the calling source) vanished; the
+            # admitted chain still runs to completion upstream.
+            self.close_connection = True
 
     def do_HEAD(self):
         # Only GET is part of the published contract.
@@ -804,10 +957,209 @@ class _DownloadBatch:
         self.manager._cond.notify_all()
 
 
+class _TrafficReject(Exception):
+    """A public GET cannot be admitted as a new call chain right now."""
+
+    def __init__(self, status, body=b'too many requests'):
+        super().__init__(body.decode('ascii', 'replace'))
+        self.status = status
+        self.body = body
+
+
+class _TrafficDeny(Exception):
+    """An inner GET failed credential or edge-fanout enforcement."""
+
+    def __init__(self, status=403, body=b'forbidden'):
+        super().__init__(body.decode('ascii', 'replace'))
+        self.status = status
+        self.body = body
+
+
+class _TrafficCredential:
+    __slots__ = ('token', 'caller', 'chain_id')
+
+    def __init__(self, token, caller, chain_id):
+        self.token = token
+        # The instance whose in-flight source request owns this credential;
+        # it is the direct caller of every entry that may accept the token.
+        self.caller = caller
+        self.chain_id = chain_id
+
+
+class _TrafficAdmission:
+    __slots__ = ('chain_id', 'demand')
+
+    def __init__(self, chain_id, demand):
+        self.chain_id = chain_id
+        # Per-instance maximum concurrent source GETs this chain may produce.
+        self.demand = demand
+
+
+class _TrafficGuard:
+    """Pool-wide admission, demand reservation and call credentials.
+
+    A public GET opens one chain.  Its maximum concurrency demand on every
+    bound instance is the root call multiplied by the declared fanout along
+    each edge, summed where paths converge on a shared instance.  Admitting
+    the chain reserves that worst-case demand against each instance's cap;
+    admitted chains therefore never starve their compliant late inner calls.
+
+    Each proxy->origin leg mints an opaque credential carried in
+    ``X-Pool-Call``; the trusted source forwards the value it received to its
+    direct dependencies' credential entries.  A credential stays valid only
+    while the owning source request is still being processed and only binds
+    the caller instance to a declared direct edge.
+    """
+
+    def __init__(self, cond):
+        self._cond = cond
+        self._chains = 0
+        self._next_chain = 0
+        # instance -> reserved worst-case demand across active chains.
+        self._committed = {}
+        # token -> _TrafficCredential for currently processing legs.
+        self._tokens = {}
+        # (caller token, callee instance id) -> concurrent inner GET count.
+        self._edge_inflight = {}
+
+    # ------------------------------------------------------------------ #
+    # Demand and chain admission
+    # ------------------------------------------------------------------ #
+
+    def demand_for(self, root_entry):
+        """Path-product fanout demand over the entry/instance DAG."""
+        order = []
+        seen = set()
+
+        def visit(entry):
+            if id(entry) in seen:
+                return
+            seen.add(id(entry))
+            for dependency in entry.dependencies:
+                visit(dependency)
+            order.append(entry)
+
+        visit(root_entry)
+        amounts = {root_entry.instance: 1}
+        for entry in reversed(order):
+            caller = entry.instance
+            amount = amounts.get(caller, 0)
+            if not amount:
+                continue
+            fanouts = caller.traffic_fanout or {}
+            for dependency in entry.dependencies:
+                callee = dependency.instance
+                fanout = fanouts.get(callee.name)
+                if fanout is None:
+                    # Every traffic-mode edge carries a validated declaration.
+                    raise _TrafficReject(503, b'traffic declaration missing')
+                amounts[callee] = amounts.get(callee, 0) + amount * fanout
+        return amounts
+
+    def admit(self, root_entry):
+        demand = self.demand_for(root_entry)
+        with self._cond:
+            if self._chains >= _TRAFFIC_MAX_CHAINS:
+                raise _TrafficReject(429, b'too many active call chains')
+            # Hard feasibility first: a demand that exceeds an involved
+            # instance's cap is impossible even on an empty pool.
+            for inst, required in demand.items():
+                limit = inst.traffic_limit
+                if limit is None or required > limit:
+                    raise _TrafficReject(
+                        429, b'call chain demand exceeds service limit')
+            # Then protect the full demand against current commitments.
+            for inst, required in demand.items():
+                if self._committed.get(inst, 0) + required > inst.traffic_limit:
+                    raise _TrafficReject(
+                        429, b'concurrency demand cannot be protected')
+            self._next_chain += 1
+            admission = _TrafficAdmission(self._next_chain, dict(demand))
+            for inst, required in demand.items():
+                self._committed[inst] = self._committed.get(inst, 0) + required
+            self._chains += 1
+            self._cond.notify_all()
+            return admission
+
+    def release(self, admission):
+        with self._cond:
+            for inst, required in admission.demand.items():
+                remaining = self._committed.get(inst, 0) - required
+                if remaining > 0:
+                    self._committed[inst] = remaining
+                else:
+                    self._committed.pop(inst, None)
+            self._chains = max(0, self._chains - 1)
+            self._cond.notify_all()
+
+    @property
+    def active_chains(self):
+        with self._cond:
+            return self._chains
+
+    # ------------------------------------------------------------------ #
+    # Credentials and per-edge fanout enforcement
+    # ------------------------------------------------------------------ #
+
+    def issue_token(self, caller_instance, chain_id):
+        token = secrets.token_hex(16)
+        with self._cond:
+            self._tokens[token] = _TrafficCredential(
+                token, caller_instance, chain_id)
+        return token
+
+    def revoke_token(self, token):
+        with self._cond:
+            self._tokens.pop(token, None)
+            self._cond.notify_all()
+
+    def authenticate(self, token, callee_entry):
+        """Validate an inner-call credential and its direct-edge binding."""
+        with self._cond:
+            credential = self._tokens.get(token)
+            if credential is None:
+                # Missing, unknown or already invalidated (reused) token.
+                raise _TrafficDeny(403, b'forbidden')
+            caller = credential.caller
+            callee = callee_entry.instance
+            fanout = (caller.traffic_fanout or {}).get(callee.name)
+            if fanout is None:
+                raise _TrafficDeny(403, b'forbidden')
+            # Binding must match the actual bound instance of the entry this
+            # request reached: the caller's declared dependency graph has to
+            # contain exactly this callee instance.
+            caller_entry = caller.entry
+            if caller_entry is not None and not any(
+                    dep.instance is callee
+                    for dep in caller_entry.dependencies):
+                raise _TrafficDeny(403, b'forbidden')
+            return credential, fanout
+
+    def enter_edge(self, credential, callee_instance, fanout):
+        key = (credential.token, id(callee_instance))
+        with self._cond:
+            current = self._edge_inflight.get(key, 0)
+            if current >= fanout:
+                raise _TrafficDeny(
+                    429, b'edge fanout concurrency exceeded')
+            self._edge_inflight[key] = current + 1
+            return key
+
+    def leave_edge(self, key):
+        with self._cond:
+            current = self._edge_inflight.get(key, 0) - 1
+            if current > 0:
+                self._edge_inflight[key] = current
+            else:
+                self._edge_inflight.pop(key, None)
+            self._cond.notify_all()
+
+
 class _GroupState:
     __slots__ = ('name', 'ordered', 'specs', 'signatures', 'shared', 'private',
                  'state', 'cancel', 'seq', 'claim', 'admitted', 'ports', 'new_instances',
-                 'entries', 'internal', 'rolling', 'rollout_candidates')
+                 'entries', 'internal', 'rolling', 'rollout_candidates',
+                 'traffic_entries', 'traffic')
 
     def __init__(self, name, ordered, signatures, shared, private, seq):
         self.name = name
@@ -831,6 +1183,11 @@ class _GroupState:
         # rollout mode, so an old chain keeps reaching its own generation
         # after the published entries switch to the new one.
         self.internal = {}
+        # Credential-enforcing dependency entries per service name in traffic
+        # mode (the same per-instance entry is shared across groups).
+        self.traffic_entries = {}
+        # Short alias for the same wiring map.
+        self.traffic = self.traffic_entries
         # A rollout currently in progress blocks other mutating operations.
         self.rolling = False
         # Candidate instances of the in-flight rollout, before cutover.
@@ -920,7 +1277,7 @@ class DeploymentPool:
     """
 
     def __init__(self, max_children, *, repairable=False, downloads=False,
-                 rollouts=False):
+                 rollouts=False, traffic=False):
         if isinstance(max_children, bool) or not isinstance(max_children, int) \
                 or not 1 <= max_children <= _MAX_CHILDREN_CAP:
             raise ValueError('max_children must be an integer between 1 and 32')
@@ -930,16 +1287,25 @@ class DeploymentPool:
             raise ValueError('downloads must be a boolean')
         if not isinstance(rollouts, bool):
             raise ValueError('rollouts must be a boolean')
+        if not isinstance(traffic, bool):
+            raise ValueError('traffic must be a boolean')
         if downloads and not repairable:
             raise ValueError('downloads requires repairable mode')
         if rollouts and not repairable:
             raise ValueError('rollouts requires repairable mode')
         if rollouts and downloads:
             raise ValueError('rollouts and downloads are mutually exclusive')
+        if traffic and not repairable:
+            raise ValueError('traffic mode requires repairable mode')
+        if traffic and rollouts:
+            raise ValueError('traffic and rollouts are mutually exclusive')
+        if traffic and downloads:
+            raise ValueError('traffic and downloads are mutually exclusive')
         self._max = max_children
         self._repairable = repairable
         self._downloads = downloads
         self._rollouts = rollouts
+        self._traffic = traffic
         self._cond = threading.Condition()
         self._instances = {}
         self._groups = {}
@@ -949,6 +1315,10 @@ class DeploymentPool:
         self._seq = 0
         self._download_manager = (
             _DownloadManager(self._cond) if downloads else None)
+        self._traffic_guard = (
+            _TrafficGuard(self._cond) if traffic else None)
+        # Stable alias for the traffic admission/credential coordinator.
+        self._traffic_manager = self._traffic_guard
 
     def download_stats(self):
         """Report coalesced download activity for this pool."""
@@ -968,7 +1338,8 @@ class DeploymentPool:
                 return None
             return 'ready' if state.state == 'ready' else 'starting'
 
-    def start(self, group, services, *, shared=()):
+    def start(self, group, services, *, shared=(), traffic_limits=None,
+               fanout=None):
         # ---- pure validation, must not leave any process side effect ----
         if not isinstance(group, str) or not group:
             raise ValueError('group must be a non-empty string')
@@ -985,11 +1356,33 @@ class DeploymentPool:
                 raise ValueError('every dependency of a shared service must be shared too')
         signatures = _recursive_signatures(specs)
 
+        traffic_limits_map = None
+        traffic_fanout_map = None
+        if self._traffic:
+            traffic_limits_map, traffic_fanout_map = self._validate_traffic_maps(
+                ordered, traffic_limits, fanout)
+
         with self._cond:
             if group in self._groups:
                 raise ValueError(f'group {group!r} is already starting, running or closing')
             if len(self._groups) >= _MAX_GROUPS:
                 raise ValueError('at most 16 groups may be active at once')
+
+            if self._traffic:
+                # Shared instances are matched by the original binding
+                # identity (the recursive structural signature).  When a
+                # later group reuses one, its cap and every outgoing edge
+                # declaration must match the first group's; validate before
+                # registering anything or spawning a process.
+                for spec in ordered:
+                    if spec.name not in shared_set:
+                        continue
+                    existing = self._instances.get(signatures[spec.name])
+                    if existing is not None and existing.state not in (
+                            'failed', 'reaping'):
+                        self._check_traffic_consistency(
+                            existing, spec, traffic_limits_map,
+                            traffic_fanout_map)
 
             private = {}
             gs = _GroupState(group, ordered, signatures, shared_set, private, self._seq)
@@ -1010,12 +1403,18 @@ class DeploymentPool:
                         self._instances[signatures[name]] = inst
                         claim += 1
                         new_instances.append(inst)
+                    if self._traffic and inst.traffic_limit is None:
+                        self._attach_traffic_config(
+                            inst, spec, traffic_limits_map, traffic_fanout_map)
                     inst.users.add(group)
                 else:
                     inst = _Instance(None, name, tuple(spec.argv), tuple(spec.requires))
                     private[name] = inst
                     claim += 1
                     new_instances.append(inst)
+                    if self._traffic:
+                        self._attach_traffic_config(
+                            inst, spec, traffic_limits_map, traffic_fanout_map)
             gs.claim = claim
             gs.new_instances = tuple(new_instances)
             self._groups[group] = gs
@@ -1032,6 +1431,77 @@ class DeploymentPool:
             self._shutdown_all(reaps)
             raise
 
+    @staticmethod
+    def _validate_int_range(value, low, high, what):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f'{what} must be an integer')
+        if not low <= value <= high:
+            raise ValueError(f'{what} must be between {low} and {high}')
+        return value
+
+    def _validate_traffic_maps(self, ordered, traffic_limits, fanout):
+        if not isinstance(traffic_limits, Mapping):
+            raise ValueError(
+                'traffic mode requires traffic_limits as a service-name mapping')
+        if not isinstance(fanout, Mapping):
+            raise ValueError(
+                'traffic mode requires fanout as a (caller, dependency) mapping')
+        expected_limits = {spec.name for spec in ordered}
+        if set(traffic_limits.keys()) != expected_limits:
+            raise ValueError(
+                'traffic_limits must declare exactly every service of the group')
+        limits = {}
+        for name, value in traffic_limits.items():
+            if not isinstance(name, str) or not name:
+                raise ValueError('traffic_limits keys must be service name strings')
+            limits[name] = self._validate_int_range(
+                value, _TRAFFIC_LIMIT_MIN, _TRAFFIC_LIMIT_MAX,
+                f'traffic_limits[{name!r}]')
+        expected_edges = {
+            (spec.name, dep)
+            for spec in ordered for dep in spec.requires
+        }
+        if set(fanout.keys()) != expected_edges:
+            raise ValueError(
+                'fanout must declare exactly every (caller, dependency) requires edge')
+        fanouts = {}
+        for key, value in fanout.items():
+            if (not isinstance(key, tuple) or len(key) != 2
+                    or not all(isinstance(part, str) and part for part in key)):
+                raise ValueError(
+                    'fanout keys must be (caller service, dependency name) tuples')
+            caller, dependency = key
+            if (caller, dependency) not in expected_edges:
+                raise ValueError(
+                    f'fanout edge {(caller, dependency)!r} is not a requires edge')
+            fanouts[key] = self._validate_int_range(
+                value, _TRAFFIC_FANOUT_MIN, _TRAFFIC_FANOUT_MAX,
+                f'fanout[{key!r}]')
+        return limits, fanouts
+
+    @staticmethod
+    def _attach_traffic_config(inst, spec, limits, fanouts):
+        inst.traffic_limit = limits[spec.name]
+        inst.traffic_fanout = {
+            dep: fanouts[(spec.name, dep)] for dep in spec.requires
+        }
+
+    @staticmethod
+    def _check_traffic_consistency(inst, spec, limits, fanouts):
+        if inst.traffic_limit != limits[spec.name]:
+            raise ValueError(
+                f'traffic limit for shared service {spec.name!r} conflicts with '
+                f'the declaration of the bound instance '
+                f'({inst.traffic_limit!r} != {limits[spec.name]!r})')
+        declared = inst.traffic_fanout or {}
+        for dep in spec.requires:
+            wanted = fanouts[(spec.name, dep)]
+            if declared.get(dep) != wanted:
+                raise ValueError(
+                    f'fanout for shared edge ({spec.name!r}, {dep!r}) conflicts '
+                    f'with the declaration of the bound instance '
+                    f'({declared.get(dep)!r} != {wanted!r})')
+
     def close(self, group):
         with self._cond:
             gs = self._groups.get(group)
@@ -1046,8 +1516,51 @@ class DeploymentPool:
                 while group in self._groups:
                     self._cond.wait()
                 return
+            if self._traffic:
+                # Control operations are serial with real processing: an
+                # admitted chain (including its late dependency calls) must
+                # finish before the group's entries and children are torn
+                # down.
+                self._traffic_drain_group_locked(gs)
             reaps = self._detach_locked(gs)
         self._shutdown_all(reaps)
+
+    def _traffic_group_entries_locked(self, gs):
+        entries = []
+        for spec in gs.ordered:
+            inst = gs.instance(self, spec.name)
+            if inst.entry is not None:
+                entries.append(inst.entry)
+            if inst.traffic_entry is not None:
+                entries.append(inst.traffic_entry)
+        return entries
+
+    def _traffic_drain_group_locked(self, gs):
+        deadline = time.monotonic() + _TRAFFIC_DRAIN_TIMEOUT
+        while True:
+            active = sum(getattr(entry, 'traffic_active', 0)
+                         for entry in self._traffic_group_entries_locked(gs))
+            if active == 0:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # Never wedge control forever; the proxy timeouts guarantee
+                # handlers unwind.  Teardown still closes the listeners.
+                return
+            self._cond.wait(min(_POLL_INTERVAL, remaining))
+
+    def _traffic_drain_instance_locked(self, inst):
+        deadline = time.monotonic() + _TRAFFIC_DRAIN_TIMEOUT
+        entries = [entry for entry in (inst.entry, inst.traffic_entry)
+                   if entry is not None]
+        while True:
+            active = sum(getattr(entry, 'traffic_active', 0) for entry in entries)
+            if active == 0:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._cond.wait(min(_POLL_INTERVAL, remaining))
 
     # ------------------------------------------------------------------ #
     # Scheduling pump
@@ -1108,6 +1621,8 @@ class DeploymentPool:
                         inst = gs.instance(self, spec.name)
                         if inst.state == 'ready':
                             self._ensure_entry_locked(gs, spec)
+                            if self._traffic:
+                                self._ensure_traffic_entry_locked(gs, spec, inst)
                             if self._rollouts and spec.name not in gs.shared:
                                 self._ensure_internal_locked(
                                     gs, spec, inst, gs.internal)
@@ -1144,7 +1659,10 @@ class DeploymentPool:
                 if action == 'ready':
                     if self._repairable:
                         for spec in gs.ordered:
+                            inst = gs.instance(self, spec.name)
                             self._ensure_entry_locked(gs, spec)
+                            if self._traffic:
+                                self._ensure_traffic_entry_locked(gs, spec, inst)
                             if self._rollouts and spec.name not in gs.shared:
                                 self._ensure_internal_locked(
                                     gs, spec, gs.instance(self, spec.name),
@@ -1191,11 +1709,32 @@ class DeploymentPool:
                            downloads=self._downloads,
                            manager=self._download_manager,
                            cond=self._cond,
-                           rollout=self._rollouts)
+                           rollout=self._rollouts,
+                           traffic_guard=self._traffic_guard)
             entry.start()
             inst.entry = entry
         gs.entries[spec.name] = inst.entry
         return inst.entry
+
+    def _ensure_traffic_entry_locked(self, gs, spec, inst):
+        """Return the credential-enforcing dependency entry for an instance.
+
+        The entry is per actual bound instance (like the public entry), so
+        groups sharing a process also share its dependency listener and the
+        same declaration/credential enforcement.
+        """
+        existing = inst.traffic_entry
+        if existing is None:
+            entry = _Entry(inst, (), cond=self._cond,
+                           traffic_guard=self._traffic_guard,
+                           traffic_strict=True)
+            entry.start()
+            inst.traffic_entry = entry
+        gs.traffic_entries[spec.name] = inst.traffic_entry
+        # Compatibility alias for tooling/tests that look at the group's
+        # internal dependency wiring.
+        gs.internal[spec.name] = inst.traffic_entry
+        return inst.traffic_entry
 
     def _ensure_internal_locked(self, gs, spec, inst, internal_map):
         """Return the per-generation internal entry for a private service."""
@@ -1217,6 +1756,12 @@ class DeploymentPool:
         """Dependency ports for a new child of ``gs`` (pool lock held)."""
         if not self._repairable:
             return {dep: gs.instance(self, dep).port
+                    for dep in spec.requires}
+        if self._traffic:
+            # Sources keep calling the stable credential entries bound to the
+            # actual dependency instances; these ports never change across a
+            # repair and carry the X-Pool-Call protocol.
+            return {dep: gs.instance(self, dep).traffic_entry.port
                     for dep in spec.requires}
         if not self._rollouts:
             return {dep: gs.entries[dep].port for dep in spec.requires}
@@ -1349,6 +1894,10 @@ class DeploymentPool:
             inst = gs.instance(self, service)
             if inst.serving():
                 raise ValueError(f'{service!r} is healthy')
+            if self._traffic:
+                # Wait for chains still using this instance's entries before
+                # replacing the exited process; the cached ports stay fixed.
+                self._traffic_drain_instance_locked(inst)
             inst.repairing = True
             inst.state = 'starting'
             inst.error = None
@@ -1754,6 +2303,10 @@ class DeploymentPool:
                 # Stop accepting requests before the backend goes away.
                 entry.close()
                 inst.entry = None
+            traffic_entry = inst.traffic_entry
+            if traffic_entry is not None:
+                traffic_entry.close()
+                inst.traffic_entry = None
             internal = inst.internal
             if internal is not None:
                 internal.close()

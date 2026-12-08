@@ -3,6 +3,7 @@ import json
 import sys
 import threading
 import time
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -19,6 +20,76 @@ def _wait_while(path):
     gate = Path(path)
     while gate.exists():
         time.sleep(0.02)
+
+
+def _traffic_fetch(port, path, token, timeout=30.0):
+    """One trusted inner GET, forwarding the pool call credential."""
+    client = HTTPConnection('127.0.0.1', port, timeout=timeout)
+    try:
+        headers = {}
+        if token:
+            headers['X-Pool-Call'] = token
+        client.request('GET', path, headers=headers)
+        with client.getresponse() as response:
+            return response.status, response.read()
+    finally:
+        client.close()
+
+
+def _record_text(path, text):
+    if path is None:
+        return
+    try:
+        Path(path).write_text(text or '', encoding='ascii')
+    except OSError:
+        pass
+
+
+def _count_hit(counter_file):
+    if counter_file is None:
+        return None
+    with _COUNTER_LOCK:
+        target = Path(counter_file)
+        current = 0
+        if target.exists():
+            try:
+                current = int(target.read_text('ascii') or 0)
+            except ValueError:
+                current = 0
+        current += 1
+        target.write_text(str(current), encoding='ascii')
+        return current
+
+
+def _concurrency_enter(path):
+    if path is None:
+        return
+    with _COUNTER_LOCK:
+        target = Path(path)
+        try:
+            state = json.loads(target.read_text('utf-8') or '{}')
+        except (OSError, ValueError):
+            state = {}
+        active = int(state.get('active', 0)) + 1
+        peak = max(int(state.get('peak', 0)), active)
+        target.write_text(json.dumps({'active': active, 'peak': peak}),
+                          encoding='utf-8')
+
+
+def _concurrency_exit(path):
+    if path is None:
+        return
+    with _COUNTER_LOCK:
+        target = Path(path)
+        try:
+            state = json.loads(target.read_text('utf-8') or '{}')
+        except (OSError, ValueError):
+            state = {}
+        active = max(0, int(state.get('active', 0)) - 1)
+        target.write_text(
+            json.dumps({'active': active,
+                        'peak': int(state.get('peak', 0))}),
+            encoding='utf-8')
 
 
 # Shared parameters of the downloadable test object.  The published size is
@@ -166,7 +237,12 @@ def _parse_range(header, size):
 def run(name, dependencies, marker=None, start_gate=None, announce_gate=None,
         block_while=None, fail_once=None, fixed_port=0, download=False,
         pause_gate=None, version_file=None, counter_file=None,
-        hold_gate=None, value=None):
+        hold_gate=None, value=None, traffic=False, traffic_gate=None,
+        park_gate=None, token_file=None, traffic_counter=None,
+        result_file=None, deps_file=None, fanout_json=None,
+        traffic_path='/traffic', concurrency_file=None):
+    if deps_file is not None:
+        _record_text(deps_file, json.dumps(dependencies, sort_keys=True))
     for port in dependencies.values():
         if fetch(port) != (200, b'ready'):
             return 8
@@ -199,6 +275,13 @@ def run(name, dependencies, marker=None, start_gate=None, announce_gate=None,
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            path = self.path.split('?', 1)[0]
+            if path == '/traffic':
+                self._traffic_orchestrate()
+                return
+            if path == '/traffic-leaf':
+                self._traffic_leaf()
+                return
             if self.path.startswith('/chain'):
                 # Walk the real dependency entries transitively and report
                 # what is reachable.  Lets an acceptance test prove traffic
@@ -248,6 +331,96 @@ def run(name, dependencies, marker=None, start_gate=None, announce_gate=None,
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_bytes(self, status, body, content_type=None):
+            self.send_response(status)
+            self.send_header('Content-Length', str(len(body)))
+            if content_type is not None:
+                self.send_header('Content-Type', content_type)
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:
+                # The external caller (or a downstream proxy) went away; the
+                # real processing above still ran to completion.
+                self.close_connection = True
+
+        def _traffic_leaf_body(self):
+            _count_hit(traffic_counter)
+            _concurrency_enter(concurrency_file)
+            if token_file is not None:
+                # Record the hop credential this source process received.
+                _record_text(token_file + '.leaf',
+                              self.headers.get('X-Pool-Call') or '')
+            if park_gate is not None:
+                # Park inside the real dependency process while the acceptance
+                # test observes concurrent occupancy.
+                _wait_while(park_gate)
+            return (value or name).encode('ascii')
+
+        def _traffic_leaf_done(self):
+            _concurrency_exit(concurrency_file)
+
+        def _traffic_leaf(self):
+            try:
+                body = self._traffic_leaf_body()
+                self._send_bytes(200, body)
+            finally:
+                self._traffic_leaf_done()
+
+        def _traffic_orchestrate(self):
+            token = self.headers.get('X-Pool-Call')
+            _record_text(token_file, token or '')
+            if traffic_gate is not None:
+                # The external request has already reached this source; park
+                # before issuing the planned dependency calls.
+                _wait_gate(traffic_gate)
+            if not dependencies:
+                # A chain endpoint with no declared dependencies is itself a
+                # leaf source: count the real reach and honor its park gate.
+                try:
+                    body = self._traffic_leaf_body()
+                    self._send_bytes(200, body)
+                finally:
+                    self._traffic_leaf_done()
+                return
+            try:
+                declared = json.loads(fanout_json) if fanout_json else {}
+            except ValueError:
+                declared = {}
+            results = {}
+            results_lock = threading.Lock()
+            threads = []
+
+            def one_call(dep_name, port, index):
+                try:
+                    status, body = _traffic_fetch(
+                        port, traffic_path, token)
+                    outcome = {'index': index, 'status': status,
+                               'body': body.decode('ascii', 'replace')}
+                except BaseException as error:  # noqa: BLE001 - recorded
+                    outcome = {'index': index, 'error': repr(error)}
+                with results_lock:
+                    results.setdefault(dep_name, []).append(outcome)
+
+            for dep_name, port in dependencies.items():
+                parallel = max(1, int(declared.get(dep_name, 1)))
+                for index in range(parallel):
+                    thread = threading.Thread(
+                        target=one_call,
+                        args=(dep_name, port, index),
+                        name=f'traffic-{name}-{dep_name}-{index}',
+                        daemon=True)
+                    thread.start()
+                    threads.append(thread)
+            for thread in threads:
+                thread.join(35)
+            payload = {'service': name, 'token': token, 'results': results}
+            _record_text(result_file,
+                         json.dumps(payload, sort_keys=True))
+            branches = ','.join(
+                f'{dep}={len(calls)}' for dep, calls in sorted(results.items()))
+            self._send_bytes(200, f'traffic-ok {name} {branches}'.encode('ascii'))
+
         def log_message(self, *_):
             pass
 
@@ -271,7 +444,7 @@ def run(name, dependencies, marker=None, start_gate=None, announce_gate=None,
 if __name__ == '__main__':
     args = sys.argv[1:]
     options = {}
-    boolean_flags = {'--download'}
+    boolean_flags = {'--download', '--traffic'}
     while args and args[0].startswith('--'):
         flag = args[0]
         if flag in boolean_flags:
@@ -299,4 +472,14 @@ if __name__ == '__main__':
         counter_file=options.get('--counter'),
         hold_gate=options.get('--hold-gate'),
         value=options.get('--value'),
+        traffic='--traffic' in options,
+        traffic_gate=options.get('--traffic-gate'),
+        park_gate=options.get('--park-gate'),
+        token_file=options.get('--token-file'),
+        traffic_counter=options.get('--traffic-counter'),
+        result_file=options.get('--result-file'),
+        deps_file=options.get('--deps-file'),
+        fanout_json=options.get('--fanout-json'),
+        traffic_path=options.get('--traffic-path', '/traffic'),
+        concurrency_file=options.get('--concurrency-file'),
     ))
