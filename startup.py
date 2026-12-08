@@ -1,14 +1,20 @@
 """Start a service group by dependency readiness and roll back a failed startup."""
 import atexit
+import errno
+import fcntl
 import json
 import os
 import secrets
 import selectors
 import shutil
+import signal
+import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from http.client import HTTPConnection
@@ -20,6 +26,21 @@ _POLL_INTERVAL = 0.25
 _MAX_GROUPS = 16
 _MAX_SERVICES = 16
 _MAX_CHILDREN_CAP = 32
+
+# Node-wide deployment pool: capacity shared by independent controller
+# processes through one manager process per runtime directory.
+_NODE_MAX_CONTROLLERS = 16
+_NODE_TERM_TIMEOUT = 5.0
+_NODE_MANAGER_IDLE_SECONDS = 1.0
+_NODE_MANAGER_READY_TIMEOUT = 15.0
+
+# Node managers are deliberately detached daemon processes that outlive the
+# controller call which spawns them and self-exit once idle.  Their handles are
+# not awaited, so silence the otherwise-spurious "subprocess is still running"
+# ResourceWarning for that specific, intentional lifecycle.
+warnings.filterwarnings(
+    'ignore', message=r'subprocess \d+ is still running',
+    category=ResourceWarning, module=__name__)
 
 # Traffic-protected call chains.
 _TRAFFIC_MAX_CHAINS = 32
@@ -64,6 +85,10 @@ class StartupFailed(RuntimeError):
 
 class StartupCancelled(StartupFailed):
     pass
+
+
+class NodeCapacityUnavailable(RuntimeError):
+    """The whole group cannot fit in the node's remaining child capacity now."""
 
 
 def fetch(port, path='/ready'):
@@ -2336,3 +2361,930 @@ class DeploymentPool:
                     # A newer instance may have replaced this one while it was
                     # being torn down; leave that mapping untouched.
             self._cond.notify_all()
+
+
+# --------------------------------------------------------------------------- #
+# Node-wide deployment pool
+#
+# Independent controller processes share one node's child capacity through a
+# small manager process per runtime directory.  The manager owns every service
+# child; the management process itself never counts toward ``max_children``.
+# Capacity is reserved for a whole group before any of its processes are
+# created, reserved slots are released the moment creation is abandoned, and a
+# controller that dies (even with SIGKILL mid-startup) leaves no orphaned
+# child because the manager detects the closed control connection and reaps
+# that controller's groups in reverse dependency order.
+# --------------------------------------------------------------------------- #
+
+
+class _NodeInstance:
+    """One service child managed by the node manager."""
+    __slots__ = ('name', 'argv', 'requires', 'state', 'child', 'port',
+                 'error', 'reserved')
+
+    def __init__(self, spec):
+        self.name = spec.name
+        self.argv = tuple(spec.argv)
+        self.requires = tuple(spec.requires)
+        # starting -> ready | failed -> reaping -> (removed)
+        self.state = 'starting'
+        self.child = None
+        self.port = None
+        self.error = None
+        # The capacity slot backing this not-yet-launched instance.
+        self.reserved = True
+
+
+class _NodeGroup:
+    """A group of private foreground services owned by one controller."""
+    __slots__ = ('name', 'ordered', 'specs', 'instances', 'state')
+
+    def __init__(self, name, ordered):
+        self.name = name
+        self.ordered = ordered
+        self.specs = {spec.name: spec for spec in ordered}
+        self.instances = {}
+        # starting -> ready | failed -> reaping -> (removed)
+        self.state = 'starting'
+
+
+class _NodeSession:
+    """A connected controller's bookkeeping inside the manager."""
+    __slots__ = ('conn', 'pid', 'groups', 'alive', 'lock')
+
+    def __init__(self, conn, pid):
+        self.conn = conn
+        self.pid = pid
+        # Group names are scoped to this controller: two controllers may use
+        # the same group name at once.
+        self.groups = {}
+        self.alive = True
+        self.lock = threading.Lock()
+
+
+class _NodeManager:
+    """Singleton per runtime directory; owns all node service children."""
+
+    def __init__(self, runtime_dir, max_children):
+        self.dir = os.fspath(runtime_dir)
+        self.max = max_children
+        self.lock = threading.RLock()
+        self.cond = threading.Condition(self.lock)
+        self.sessions = {}
+        self.session_seq = 0
+        self.nchildren = 0
+        self.reserved = 0
+        self.peak = 0
+        self.shutting_down = False
+        self.idle_since = None
+        self.socket_path = os.path.join(self.dir, 'node-pool.sock')
+        self.pid_path = os.path.join(self.dir, 'node-pool.pid')
+        self.server = None
+        self.janitor = None
+
+    # ------------------------------------------------------------------ #
+    # Process lifecycle
+    # ------------------------------------------------------------------ #
+
+    def serve(self):
+        # A stale socket/pid can only remain from a manager that did not shut
+        # down cleanly; the spawn lock guarantees no live manager owns it.
+        for path in (self.socket_path, self.pid_path):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            server.bind(self.socket_path)
+            os.chmod(self.socket_path, 0o600)
+            server.listen(_NODE_MAX_CONTROLLERS * 2)
+            # Service children must not inherit the control socket.
+            flags = fcntl.fcntl(server.fileno(), fcntl.F_GETFD)
+            fcntl.fcntl(server.fileno(), fcntl.F_SETFD,
+                        flags | fcntl.FD_CLOEXEC)
+            self.server = server
+            with open(self.pid_path, 'w', encoding='ascii') as handle:
+                handle.write(str(os.getpid()))
+        except BaseException:
+            server.close()
+            raise
+
+        # Termination signals shut the manager down cleanly: it first reaps
+        # every group still under its care.
+        signal.signal(signal.SIGTERM, self._on_signal)
+        signal.signal(signal.SIGINT, self._on_signal)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+        self.janitor = threading.Thread(target=self._janitor_loop,
+                                        name='node-pool-janitor', daemon=True)
+        self.janitor.start()
+        try:
+            # A blocking accept() is not interrupted by closing the listening
+            # socket from the janitor thread on Linux, so poll with a timeout
+            # and re-check the shutdown flag.
+            server.settimeout(0.5)
+            while not self.shutting_down:
+                try:
+                    conn, _ = server.accept()
+                except socket.timeout:
+                    continue
+                except OSError as error:
+                    if error.errno in (errno.EBADF, errno.EINVAL):
+                        break
+                    raise
+                # Each controller owns one long-lived control connection and
+                # is serviced by its own thread, so a blocking start never
+                # stops the manager from accepting another controller.
+                thread = threading.Thread(
+                    target=self._handle_connection, args=(conn,),
+                    name='node-pool-conn', daemon=True)
+                thread.start()
+        finally:
+            self._shutdown_everything()
+            self._remove_runtime_files()
+
+    def _on_signal(self, signum, frame):
+        with self.lock:
+            self.shutting_down = True
+            if self.server is not None:
+                try:
+                    self.server.close()
+                except OSError:
+                    pass
+
+    def _remove_runtime_files(self):
+        for path in (self.socket_path, self.pid_path):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+    # ------------------------------------------------------------------ #
+    # Connection handling
+    # ------------------------------------------------------------------ #
+
+    def _handle_connection(self, conn):
+        # Controller connections must be CLOEXEC so service children never
+        # inherit them: an inherited socket would keep a killed controller's
+        # connection open and hide the EOF that triggers orphan cleanup.
+        flags = fcntl.fcntl(conn.fileno(), fcntl.F_GETFD)
+        fcntl.fcntl(conn.fileno(), fcntl.F_SETFD,
+                    flags | fcntl.FD_CLOEXEC)
+        try:
+            line = _recv_line(conn)
+        except (OSError, ValueError):
+            _close_conn(conn)
+            return
+        if line is None:
+            _close_conn(conn)
+            return
+        try:
+            hello = json.loads(line)
+        except ValueError:
+            _close_conn(conn)
+            return
+        if hello.get('op') != 'hello' or not isinstance(
+                hello.get('pid'), int) or isinstance(hello.get('pid'), bool):
+            _send_error(conn, ValueError('invalid handshake'))
+            _close_conn(conn)
+            return
+        with self.lock:
+            if self.shutting_down:
+                _send_error(conn, RuntimeError('node manager is shutting down'))
+                _close_conn(conn)
+                return
+            if len(self.sessions) >= _NODE_MAX_CONTROLLERS:
+                _send_error(conn, ValueError(
+                    'at most 16 controllers may share one node directory'))
+                _close_conn(conn)
+                return
+            self.session_seq += 1
+            session_id = self.session_seq
+            session = _NodeSession(conn, hello['pid'])
+            self.sessions[session_id] = session
+            self.idle_since = None
+        try:
+            _send_response(conn, {'ok': True, 'session': session_id,
+                                  'max_children': self.max})
+        except OSError:
+            self._drop_session(session_id)
+            _close_conn(conn)
+            return
+        # The request loop blocks on recv and learns of a killed controller
+        # via EOF; the janitor's pid liveness check is a second safety net.
+        self._request_loop(session_id, session)
+
+    def _request_loop(self, session_id, session):
+        conn = session.conn
+        while session.alive:
+            try:
+                line = _recv_line(conn)
+            except (OSError, ValueError):
+                break
+            if line is None:
+                break
+            try:
+                request = json.loads(line)
+            except ValueError:
+                try:
+                    _send_error(conn, ValueError('invalid request'))
+                except OSError:
+                    break
+                continue
+            # Serialize calls made on one controller connection as required.
+            with session.lock:
+                if not session.alive:
+                    break
+                closing = self._dispatch(session_id, session, conn, request)
+            if closing:
+                # A shutdown request is the graceful end of this connection:
+                # drop the session now so the manager can idle out even if
+                # the client lingers before closing its socket.
+                break
+        self._drop_session(session_id)
+        _close_conn(conn)
+
+    def _dispatch(self, session_id, session, conn, request):
+        op = request.get('op')
+        try:
+            if op == 'start':
+                result = self._handle_start(session, request)
+            elif op == 'close':
+                result = self._handle_close(session, request)
+            elif op == 'shutdown':
+                self._handle_session_shutdown(session)
+                result = {'ok': True}
+            else:
+                raise ValueError(f'unknown request {op!r}')
+        except (ValueError, NodeCapacityUnavailable, StartupFailed) as error:
+            if session.alive:
+                _send_error(conn, error)
+            return op == 'shutdown'
+        except BaseException as error:  # pragma: no cover - defensive
+            if session.alive:
+                _send_error(conn, RuntimeError(repr(error)))
+            return op == 'shutdown'
+        if session.alive:
+            try:
+                _send_response(conn, result)
+            except OSError:
+                self._drop_session(session_id)
+        return op == 'shutdown'
+
+    # ------------------------------------------------------------------ #
+    # start / close / shutdown
+    # ------------------------------------------------------------------ #
+
+    def _handle_start(self, session, request):
+        group = request.get('group')
+        if not isinstance(group, str) or not group:
+            raise ValueError('group must be a non-empty string')
+        services = request.get('services')
+        if not isinstance(services, list) or not services:
+            raise ValueError('each group needs between 1 and 16 distinct services')
+        if len(services) > _MAX_SERVICES:
+            raise ValueError('each group needs between 1 and 16 distinct services')
+        specs = []
+        for item in services:
+            if not isinstance(item, dict) or not isinstance(
+                    item.get('name'), str) or not isinstance(
+                    item.get('argv'), list) or not isinstance(
+                    item.get('requires'), list):
+                raise ValueError('invalid service description')
+            specs.append(Service(item['name'], tuple(item['argv']),
+                                 tuple(item['requires'])))
+        ordered = _topological_order(specs)
+        if len(session.groups) >= _MAX_GROUPS:
+            raise ValueError('a controller may manage at most 16 groups')
+        with self.lock:
+            if not session.alive:
+                raise StartupFailed('controller connection is gone')
+            if group in session.groups:
+                raise ValueError(f'group {group!r} is already in use')
+            size = len(ordered)
+            if size > self.max:
+                raise ValueError(
+                    'group is larger than the node child capacity')
+            if self.nchildren + self.reserved + size > self.max:
+                # No waiting: the whole group must fit right now, and nothing
+                # belonging to this request may be created on rejection.
+                raise NodeCapacityUnavailable(
+                    'node has no room for the whole group')
+            gs = _NodeGroup(group, ordered)
+            for spec in ordered:
+                inst = _NodeInstance(spec)
+                gs.instances[spec.name] = inst
+                self.reserved += 1
+            session.groups[group] = gs
+            self.idle_since = None
+
+        try:
+            ports = self._run_group(session, gs)
+        except BaseException:
+            reaps = self._detach_group(session, gs)
+            self._reap_instances(reaps)
+            raise
+        return {'ok': True, 'ports': ports}
+
+    def _run_group(self, session, gs):
+        for spec in gs.ordered:
+            inst = gs.instances[spec.name]
+            with self.lock:
+                if not session.alive:
+                    raise StartupFailed('controller vanished during startup')
+                if gs.state != 'starting' or inst.state != 'starting':
+                    raise StartupFailed(
+                        f'{spec.name} group is being torn down')
+                dependency_ports = {
+                    dep: gs.instances[dep].port for dep in spec.requires}
+                payload = json.dumps(dependency_ports)
+            self._launch_and_ready(session, gs, spec, inst, payload)
+        with self.lock:
+            if not session.alive:
+                raise StartupFailed('controller vanished during startup')
+            gs.state = 'ready'
+            return {spec.name: gs.instances[spec.name].port
+                    for spec in gs.ordered}
+
+    def _launch_and_ready(self, session, gs, spec, inst, payload):
+        # Hold the manager lock across Popen and the reservation-to-child
+        # handover so a controller disappearance racing process creation can
+        # neither double-release the seat nor lose the new child: every state
+        # transition is atomic with respect to the reaper.  Popen only forks
+        # and execs a trusted program, so the critical section stays short.
+        with self.lock:
+            if not session.alive or gs.state != 'starting' \
+                    or inst.state != 'starting' or inst.child is not None:
+                raise StartupFailed(
+                    f'{spec.name} group is being torn down')
+            try:
+                child = subprocess.Popen(
+                    [*inst.argv, payload],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    start_new_session=True,
+                    # Service children must never hold a control socket:
+                    # otherwise a killed controller's connection would stay
+                    # half-open through its own child and the manager could
+                    # not see the EOF that triggers orphan cleanup.
+                    close_fds=True,
+                )
+            except OSError as error:
+                # The reserved seat is released immediately and the group's
+                # failure is handled by the caller's rollback.
+                inst.state = 'failed'
+                inst.error = StartupFailed(
+                    f'{spec.name} could not be started: {error}')
+                raise inst.error
+            inst.child = child
+            # The reserved slot turns into the live child slot; the process
+            # keeps the seat until it is reaped even if termination starts.
+            inst.reserved = False
+            self.reserved -= 1
+            self.nchildren += 1
+            if self.nchildren > self.peak:
+                self.peak = self.nchildren
+            self.cond.notify_all()
+
+        deadline = time.monotonic() + _POOL_READY_TIMEOUT
+        selector = selectors.DefaultSelector()
+        selector.register(child.stdout, selectors.EVENT_READ)
+        try:
+            while True:
+                with self.lock:
+                    if not session.alive or gs.state != 'starting' \
+                            or inst.state != 'starting':
+                        raise StartupFailed(
+                            f'{spec.name} group is being torn down')
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        error = StartupFailed(
+                            f'{spec.name} readiness timed out')
+                        inst.state = 'failed'
+                        inst.error = error
+                        raise error
+                events = selector.select(min(_POLL_INTERVAL, max(0.0, remaining)))
+                if not events:
+                    continue
+                try:
+                    announcement = os.read(child.stdout.fileno(), 32)
+                except OSError:
+                    announcement = b''
+                if not announcement:
+                    with self.lock:
+                        error = StartupFailed(
+                            f'{spec.name} exited before readiness')
+                        inst.state = 'failed'
+                        inst.error = error
+                    raise error
+                try:
+                    port = int(announcement)
+                    if not 1 <= port <= 65535:
+                        raise ValueError('port out of range')
+                except ValueError:
+                    with self.lock:
+                        error = StartupFailed(
+                            f'{spec.name} readiness announcement invalid')
+                        inst.state = 'failed'
+                        inst.error = error
+                    raise error
+                try:
+                    healthy = fetch(port) == (200, b'ready')
+                except OSError:
+                    healthy = False
+                with self.lock:
+                    if not session.alive or gs.state != 'starting' \
+                            or inst.state != 'starting':
+                        raise StartupFailed(
+                            f'{spec.name} group is being torn down')
+                    if not healthy:
+                        error = StartupFailed(
+                            f'{spec.name} readiness check failed')
+                        inst.state = 'failed'
+                        inst.error = error
+                        raise error
+                    inst.state = 'ready'
+                    inst.port = port
+                    self.cond.notify_all()
+                return
+        finally:
+            selector.close()
+
+    def _handle_close(self, session, request):
+        group = request.get('group')
+        if not isinstance(group, str) or not group:
+            raise ValueError('group must be a non-empty string')
+        with self.lock:
+            gs = session.groups.pop(group, None)
+            if gs is None:
+                # Unknown group: no side effects.
+                return {'ok': True}
+            reaps = self._detach_group_locked(session, gs)
+        self._reap_instances(reaps)
+        return {'ok': True}
+
+    def _handle_session_shutdown(self, session):
+        with self.lock:
+            reaps = []
+            for gs in list(session.groups.values()):
+                reaps.extend(self._detach_group_locked(session, gs))
+            session.groups.clear()
+        self._reap_instances(reaps)
+
+    # ------------------------------------------------------------------ #
+    # Controller disappearance and reaping
+    # ------------------------------------------------------------------ #
+
+    def _drop_session(self, session_id):
+        with self.lock:
+            session = self.sessions.get(session_id)
+            if session is None:
+                return
+            session.alive = False
+            reaps = []
+            for gs in list(session.groups.values()):
+                reaps.extend(self._detach_group_locked(session, gs))
+            session.groups.clear()
+            del self.sessions[session_id]
+        self._reap_instances(reaps)
+
+    def _detach_group(self, session, gs):
+        with self.lock:
+            if gs.name not in session.groups:
+                return []
+            session.groups.pop(gs.name, None)
+            return self._detach_group_locked(session, gs)
+
+    def _detach_group_locked(self, session, gs):
+        if gs.state == 'reaping':
+            return []
+        gs.state = 'reaping'
+        reaps = []
+        # Reverse dependency order: dependants leave before their backends.
+        for spec in reversed(gs.ordered):
+            inst = gs.instances.pop(spec.name, None)
+            if inst is None or inst.state == 'reaping':
+                continue
+            if inst.reserved:
+                # This instance will never create a process: its seat is free
+                # for another group immediately, without waiting for siblings.
+                inst.reserved = False
+                self.reserved -= 1
+            inst.state = 'reaping'
+            reaps.append(inst)
+        self.cond.notify_all()
+        return reaps
+
+    def _reap_instances(self, instances):
+        """SIGTERM each child (reverse order set by caller), wait 5s, kill."""
+        if not instances:
+            return
+        for inst in instances:
+            child = inst.child
+            if child is None:
+                continue
+            if child.poll() is None:
+                try:
+                    child.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    child.wait(timeout=_NODE_TERM_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+            else:
+                child.wait()
+            try:
+                child.stdout.close()
+            except OSError:
+                pass
+        with self.lock:
+            for inst in instances:
+                if inst.child is not None:
+                    self.nchildren -= 1
+            self.cond.notify_all()
+
+    def _janitor_loop(self):
+        while True:
+            reaps = []
+            with self.lock:
+                if self.shutting_down:
+                    return
+                # Belt and braces: the control socket's EOF is the primary
+                # liveness signal; this pid check also covers environments
+                # where a half-closed socket takes longer to notice.
+                for session_id, session in list(self.sessions.items()):
+                    if session.alive and not _pid_alive(session.pid):
+                        session.alive = False
+                        for gs in list(session.groups.values()):
+                            reaps.extend(
+                                self._detach_group_locked(session, gs))
+                        session.groups.clear()
+                        del self.sessions[session_id]
+                if self.sessions:
+                    # Busy: any idle countdown restarts once all controllers
+                    # leave again.
+                    self.idle_since = None
+                elif self.nchildren == 0 and self.reserved == 0:
+                    if self.idle_since is None:
+                        self.idle_since = time.monotonic()
+                    elif time.monotonic() - self.idle_since \
+                            >= _NODE_MANAGER_IDLE_SECONDS:
+                        self.shutting_down = True
+                        try:
+                            if self.server is not None:
+                                self.server.close()
+                        except OSError:
+                            pass
+                # Bounded wait so a dead controller is detected by pid even
+                # if no other activity wakes the condition.
+                self.cond.wait(0.25)
+            if reaps:
+                self._reap_instances(reaps)
+
+    def _shutdown_everything(self):
+        with self.lock:
+            reaps = []
+            for session in list(self.sessions.values()):
+                session.alive = False
+                for gs in list(session.groups.values()):
+                    reaps.extend(
+                        self._detach_group_locked(session, gs))
+                session.groups.clear()
+            self.sessions.clear()
+        self._reap_instances(reaps)
+        with self.lock:
+            while self.nchildren or self.reserved:
+                self.cond.wait(_POLL_INTERVAL)
+
+
+def _pid_alive(pid):
+    # A SIGKILLed peer whose parent has not reaped it stays a zombie:
+    # kill(pid, 0) still succeeds, so consult the real run state.
+    try:
+        with open(f'/proc/{pid}/stat', 'rb') as handle:
+            data = handle.read()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+    # pid (comm) state ...  -- the comm field may contain spaces/parens.
+    state = data[data.rfind(b')') + 2:data.rfind(b')') + 3]
+    return state != b'Z'
+
+
+# Per-socket framed readers, keyed by file descriptor.  Entries are removed in
+# _close_conn before an fd can be reused.
+_NODE_RECV_BUFFERS = {}
+
+
+def _recv_line(conn):
+    """Read one newline-terminated UTF-8 frame from a stream socket.
+
+    Returns ``None`` on a clean EOF before any data.  A partial frame at EOF
+    is an error.  The socket is always used serially per connection, so a
+    buffered file object can safely hold any bytes beyond the newline.
+    """
+    key = conn.fileno()
+    buffer = _NODE_RECV_BUFFERS.get(key)
+    if buffer is None:
+        buffer = conn.makefile('rb')
+        _NODE_RECV_BUFFERS[key] = buffer
+    line = buffer.readline()
+    if line == b'':
+        return None
+    if not line.endswith(b'\n'):
+        raise ValueError('connection closed mid-message')
+    return line[:-1].decode('utf-8')
+
+
+def _send_all(conn, payload):
+    conn.sendall(payload)
+
+
+def _send_response(conn, payload):
+    _send_all(conn, (json.dumps(payload) + '\n').encode('utf-8'))
+
+
+def _send_error(conn, error):
+    payload = {'ok': False, 'error': type(error).__name__,
+               'message': str(error)}
+    try:
+        _send_all(conn, (json.dumps(payload) + '\n').encode('utf-8'))
+    except OSError:
+        pass
+
+
+def _close_conn(conn):
+    try:
+        key = conn.fileno()
+    except OSError:
+        key = None
+    if key is not None:
+        buffer = _NODE_RECV_BUFFERS.pop(key, None)
+        if buffer is not None:
+            try:
+                buffer.close()
+            except OSError:
+                pass
+    try:
+        conn.close()
+    except OSError:
+        pass
+
+
+def _node_manager_main(runtime_dir, max_children):
+    manager = _NodeManager(runtime_dir, max_children)
+    manager.serve()
+    return 0
+
+
+class NodeDeploymentPool:
+    """One controller's handle to the node-wide shared child capacity.
+
+    Several ``NodeDeploymentPool`` instances created by independent controller
+    processes with the same ``runtime_dir`` share one node manager and one
+    ``max_children`` budget.  The manager process is not counted as a child.
+    Calls within one controller are serial; different controllers may call
+    concurrently.
+    """
+
+    def __init__(self, runtime_dir, max_children):
+        if isinstance(max_children, bool) or not isinstance(max_children, int) \
+                or not 1 <= max_children <= _MAX_CHILDREN_CAP:
+            raise ValueError('max_children must be an integer between 1 and 32')
+        if not isinstance(runtime_dir, (str, os.PathLike)) or not os.fspath(
+                runtime_dir):
+            raise ValueError('runtime_dir must be a non-empty local path')
+        runtime_dir = os.path.abspath(os.fspath(runtime_dir))
+        if not os.path.isdir(runtime_dir):
+            raise ValueError('runtime_dir must be an existing directory')
+        self._dir = runtime_dir
+        self._max = max_children
+        self._groups = set()
+        self._closed = False
+        self._conn = None
+        self._session = None
+        self._ensure_manager()
+        self._connect()
+        atexit.register(self._atexit_shutdown)
+
+    # ------------------------------------------------------------------ #
+    # Manager bootstrap and connection management
+    # ------------------------------------------------------------------ #
+
+    def _lock_path(self):
+        return os.path.join(self._dir, 'node-pool.bootstrap.lock')
+
+    def _socket_path(self):
+        return os.path.join(self._dir, 'node-pool.sock')
+
+    def _pid_path(self):
+        return os.path.join(self._dir, 'node-pool.pid')
+
+    def _ensure_manager(self):
+        lock_handle = open(self._lock_path(), 'a+')
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+            if self._manager_live():
+                self._check_capacity_matches()
+                return
+            # A stale socket/pid from an unclean exit is replaced by the
+            # freshly spawned manager.  It is a deliberately detached daemon:
+            # it serves until every controller leaves, then exits on its own.
+            # The module-level filter below silences the "still running"
+            # ResourceWarning that the unreferenced child raises at shutdown.
+            argv = [sys.executable, '-B', '-I', os.path.abspath(__file__),
+                    '--node-pool-manager', self._dir, str(self._max)]
+            subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+            deadline = time.monotonic() + _NODE_MANAGER_READY_TIMEOUT
+            while time.monotonic() < deadline:
+                if os.path.exists(self._socket_path()):
+                    try:
+                        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        probe.settimeout(1.0)
+                        probe.connect(self._socket_path())
+                        probe.close()
+                        break
+                    except OSError:
+                        time.sleep(0.02)
+                time.sleep(0.02)
+            else:
+                raise RuntimeError('node manager did not start')
+        finally:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+            lock_handle.close()
+
+    def _read_manager_pid(self):
+        try:
+            with open(self._pid_path(), encoding='ascii') as handle:
+                return int(handle.read().strip())
+        except (OSError, ValueError):
+            return None
+
+    def _manager_live(self):
+        pid = self._read_manager_pid()
+        return pid is not None and _pid_alive(pid)
+
+    def _check_capacity_matches(self):
+        # Ask the running manager for its configured capacity by performing a
+        # throwaway handshake; mismatched constructors are rejected.
+        conn = self._open_connection()
+        try:
+            _send_response(conn, {'op': 'hello', 'pid': os.getpid()})
+            reply = json.loads(_recv_line(conn))
+        finally:
+            _close_conn(conn)
+        if not reply.get('ok'):
+            raise ValueError(reply.get('message', 'manager rejected handshake'))
+        if reply.get('max_children') != self._max:
+            raise ValueError(
+                'max_children differs from the existing node manager for this '
+                f'directory ({reply.get("max_children")} != {self._max})')
+
+    def _open_connection(self):
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.connect(self._socket_path())
+        flags = fcntl.fcntl(conn.fileno(), fcntl.F_GETFD)
+        fcntl.fcntl(conn.fileno(), fcntl.F_SETFD,
+                    flags | fcntl.FD_CLOEXEC)
+        return conn
+
+    def _connect(self):
+        last_error = None
+        for _ in range(50):
+            try:
+                conn = self._open_connection()
+            except OSError as error:
+                # The manager may have idled out between discovery and
+                # connection; re-bootstrap it and try again.
+                last_error = error
+                try:
+                    self._ensure_manager()
+                except OSError:
+                    pass
+                time.sleep(0.05)
+                continue
+            try:
+                _send_response(conn, {'op': 'hello', 'pid': os.getpid()})
+                reply = json.loads(_recv_line(conn))
+            except (OSError, ValueError) as error:
+                _close_conn(conn)
+                last_error = error
+                time.sleep(0.05)
+                continue
+            if not reply.get('ok'):
+                _close_conn(conn)
+                raise ValueError(
+                    reply.get('message', 'manager rejected handshake'))
+            if reply.get('max_children') != self._max:
+                _close_conn(conn)
+                raise ValueError(
+                    'max_children differs from the existing node manager '
+                    f'for this directory ({reply.get("max_children")} '
+                    f'!= {self._max})')
+            self._conn = conn
+            self._session = reply['session']
+            return
+        raise RuntimeError(
+            f'could not connect to node manager: {last_error!r}')
+
+    def _request(self, payload):
+        if self._closed:
+            raise RuntimeError('this node pool handle is shut down')
+        _send_response(self._conn, payload)
+        line = _recv_line(self._conn)
+        if line is None:
+            raise RuntimeError('node manager connection closed')
+        reply = json.loads(line)
+        if reply.get('ok'):
+            return reply
+        kind = reply.get('error')
+        message = reply.get('message', '')
+        if kind == 'ValueError':
+            raise ValueError(message)
+        if kind == 'NodeCapacityUnavailable':
+            raise NodeCapacityUnavailable(message)
+        if kind in ('StartupFailed', 'StartupCancelled'):
+            raise StartupFailed(message)
+        raise RuntimeError(message)
+
+    # ------------------------------------------------------------------ #
+    # Public API
+    # ------------------------------------------------------------------ #
+
+    def start(self, group, services):
+        if self._closed:
+            raise RuntimeError('this node pool handle is shut down')
+        if not isinstance(group, str) or not group:
+            raise ValueError('group must be a non-empty string')
+        services = tuple(services)
+        if not 1 <= len(services) <= _MAX_SERVICES:
+            raise ValueError(
+                'each group needs between 1 and 16 distinct services')
+        ordered = _topological_order(services)
+        payload = {
+            'op': 'start',
+            'group': group,
+            'services': [
+                {'name': spec.name, 'argv': list(spec.argv),
+                 'requires': list(spec.requires)}
+                for spec in ordered],
+        }
+        reply = self._request(payload)
+        self._groups.add(group)
+        return dict(reply['ports'])
+
+    def close(self, group):
+        if self._closed:
+            return
+        if group not in self._groups:
+            # Still inform the manager in case its bookkeeping differs; an
+            # unknown group there is a documented no-op.
+            try:
+                self._request({'op': 'close', 'group': group})
+            except (OSError, RuntimeError):
+                pass
+            return
+        self._request({'op': 'close', 'group': group})
+        self._groups.discard(group)
+
+    def shutdown(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._request({'op': 'shutdown'})
+        except (OSError, RuntimeError):
+            pass
+        self._groups.clear()
+        _close_conn(self._conn)
+        self._conn = None
+
+    def _atexit_shutdown(self):
+        try:
+            self.shutdown()
+        except Exception:  # pragma: no cover - best effort at interpreter exit
+            pass
+
+
+if __name__ == '__main__' and len(sys.argv) >= 4 \
+        and sys.argv[1] == '--node-pool-manager':
+    raise SystemExit(
+        _node_manager_main(runtime_dir=sys.argv[2],
+                           max_children=int(sys.argv[3])))

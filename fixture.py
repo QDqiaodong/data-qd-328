@@ -1,5 +1,6 @@
 import hashlib
 import json
+import signal
 import sys
 import threading
 import time
@@ -240,7 +241,23 @@ def run(name, dependencies, marker=None, start_gate=None, announce_gate=None,
         hold_gate=None, value=None, traffic=False, traffic_gate=None,
         park_gate=None, token_file=None, traffic_counter=None,
         result_file=None, deps_file=None, fanout_json=None,
-        traffic_path='/traffic', concurrency_file=None):
+        traffic_path='/traffic', concurrency_file=None, term_gate=None):
+    # When a term gate is configured the service acknowledges SIGTERM but
+    # stays parked at the exit door until the gate file appears, so tests can
+    # observe a process that has received the termination signal without
+    # releasing its capacity seat yet.
+    if term_gate is not None:
+        term_marker = Path(
+            str(Path(term_gate).with_name(Path(term_gate).name + '.term')))
+
+        def _term_handler(signum, frame):
+            # Record that the termination signal arrived while the service is
+            # still parked at its exit door.
+            _record_text(str(term_marker), 'term')
+            _wait_gate(term_gate)
+            raise SystemExit(0)
+
+        signal.signal(signal.SIGTERM, _term_handler)
     if deps_file is not None:
         _record_text(deps_file, json.dumps(dependencies, sort_keys=True))
     for port in dependencies.values():
@@ -482,4 +499,5 @@ if __name__ == '__main__':
         fanout_json=options.get('--fanout-json'),
         traffic_path=options.get('--traffic-path', '/traffic'),
         concurrency_file=options.get('--concurrency-file'),
+        term_gate=options.get('--term-gate'),
     ))
